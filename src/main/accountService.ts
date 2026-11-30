@@ -13,12 +13,14 @@ import {
   type TokenRefreshResult,
   type UsageResponse
 } from './kiroApi'
-import { errorMessage, isCredentialRejected } from '../shared/errors'
+import { errorMessage, httpStatusOf, isRateLimited } from '../shared/errors'
 import { resolveProfileArn } from './kiroAuth'
+import { patchAccountCredentials, storedCredentialsOf } from './store'
 import { sleep } from './utils'
 import { DEFAULT_REGION } from '../shared/regions'
 import type {
   Account,
+  AccountCredentials,
   AccountSnapshot,
   AuthMethod,
   IdpType,
@@ -52,8 +54,12 @@ function inferAuthMethod(provider?: IdpType, explicit?: AuthMethod): AuthMethod 
  * 授权类错误（401/403/scope）重试也是同样结果，不浪费时间。
  */
 function isRetryableError(msg: string): boolean {
+  // 限流（含带限流措辞的 403）是临时的，退避后重试；要排在授权判断之前
+  if (isRateLimited(msg)) return true
   if (isAuthScopeError(msg) || isBannedError(msg)) return false
-  return /timeout|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket|network|fetch failed|aborted|50\d/i.test(
+  const status = httpStatusOf(msg)
+  if (status !== undefined) return status === 408 || status === 429 || status >= 500
+  return /timeout|超时|ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|socket|network|fetch failed|aborted/i.test(
     msg
   )
 }
@@ -89,43 +95,46 @@ interface UsageIdentity {
 }
 
 /**
- * 用量接口的 profileArn 候选，按成功率排序。
+ * 用量接口的 profileArn 候选，按成功率排序，惰性产出。
  *
  * 背景：profileArn 是必填，不带会被拒（用量 403、模型列表 400 Invalid profileArn）。
  * 但「补一个」不能瞎补——**Enterprise 必须用它自己 profile 的真实 ARN**，
  * kiroAuth 里那个硬编码兜底 ARN 属于另一个组织，送出去会被判 403 "Invalid token"。
- * 所以 Enterprise 先问一次 ListAvailableProfiles，拿到真实 ARN 再谈兜底。
+ * 所以 Enterprise 要问 ListAvailableProfiles 拿真实 ARN 再谈兜底。
+ *
+ * 惰性：账号已存的 ARN 排第一，命中就不再往后取，Enterprise 也就不必每轮都多发一次
+ * ListAvailableProfiles——只有存的那个被拒了才去问。
  *
  * 其余登录方式没有 profile 概念，用固定 ARN 即可：
  * 社交 → 后端认的那个共享 social ARN；Builder ID → Kiro IDE 的硬编码占位符。
  */
-async function usageArnCandidates(
+async function* usageArnCandidates(
   accessToken: string,
   input: UsageIdentity
-): Promise<(string | undefined)[]> {
-  const out: (string | undefined)[] = []
-  const push = (arn?: string): void => {
-    if (!out.includes(arn)) out.push(arn)
+): AsyncGenerator<string | undefined> {
+  const seen = new Set<string | undefined>()
+  const fresh = (arn?: string): boolean => {
+    if (seen.has(arn)) return false
+    seen.add(arn)
+    return true
   }
 
   // 账号已存的 ARN 最可信：它要么来自上游，要么是校验时实测过的
-  if (input.profileArn) push(input.profileArn)
+  if (input.profileArn && fresh(input.profileArn)) yield input.profileArn
 
   if (input.provider === 'Enterprise') {
     const [real] = await listAvailableProfiles(accessToken, input.region).catch(() => [])
-    if (real) push(real)
+    if (real && fresh(real)) yield real
   }
 
-  push(
-    resolveProfileArn({
-      authMethod: input.authMethod,
-      provider: input.provider,
-      region: input.region
-    })
-  )
+  const fallback = resolveProfileArn({
+    authMethod: input.authMethod,
+    provider: input.provider,
+    region: input.region
+  })
+  if (fresh(fallback)) yield fallback
   // 末位兜底：后端当前要求必填，留着只为它哪天改回去时还有条路
-  push(undefined)
-  return out
+  if (fresh(undefined)) yield undefined
 }
 
 /** ARN 不被接受的判据：授权维度的错误，或上游明确点名 profileArn */
@@ -144,10 +153,9 @@ async function queryUsage(
   idp: string,
   input: UsageIdentity
 ): Promise<{ usage: UsageResponse; profileArn?: string }> {
-  const candidates = await usageArnCandidates(accessToken, input)
   let lastError: unknown
 
-  for (const candidate of candidates) {
+  for await (const candidate of usageArnCandidates(accessToken, input)) {
     try {
       // 批量刷新时并发较高，网络抖动很常见，带上有限重试减少「刷新失败」
       const usage = await withRetry('查询用量', () =>
@@ -209,8 +217,8 @@ async function refreshWithRetry(
     if (!res.success || !res.accessToken) {
       /*
        * 把发起端按状态码得出的可重试结论挂到 Error 上带给 withRetry。
-       * 刷新端点的 403 是限流，而用量接口的 403 是确定性失败，光看错误文案分不开，
-       * 只能由知道自己在调哪个接口的那一层来标注。
+       * 刷新端点的 403 要看响应体：带限流措辞的重试，其余是凭证被拒（见 isRetryableRefreshStatus）；
+       * 只有知道自己在调哪个接口的那一层能分清，所以由它来标注。
        */
       const error = new Error(res.error || fallbackError) as Error & { retryable?: boolean }
       error.retryable = res.retryable
@@ -266,15 +274,35 @@ export async function verifyCredentials(input: VerifyCredentialsInput): Promise<
 // ============ 刷新状态 / 积分 ============
 
 /**
+ * 用量查询失败是否意味着 accessToken 过期、值得换一个再试。
+ *
+ * 401 一定是；403 只有带 token 语义时才算——过期 token 在 REST 端点上常回
+ * 403 "bearer token … invalid"，而限流和真正的权限 403 换 token 没用。
+ */
+function isExpiredTokenError(msg: string): boolean {
+  if (isRateLimited(msg)) return false
+  const status = httpStatusOf(msg)
+  if (status === 401) return true
+  if (status !== 403) return false
+  const m = msg.toLowerCase()
+  return m.includes('token') || m.includes('expired')
+}
+
+/** accessToken 剩余寿命低于这个值就先续期再查，避免请求发出途中过期 */
+const ACCESS_TOKEN_MIN_REMAINING_MS = 60_000
+
+/**
  * 查询账号最新的订阅、用量与积分。
- * accessToken 过期（401）时会用 refreshToken 自动续一次并重试。
+ *
+ * accessToken 快过期时先续期；查询仍然遇到过期类错误（401 / 带 token 语义的 403）
+ * 时再续一次重试。续期一律走 refreshAccountToken：与密钥刷新共用去重，并且立即落盘。
  */
 export async function checkAccountStatus(account: Account): Promise<AccountSnapshot> {
-  const { accessToken, refreshToken, clientId, clientSecret, region, authMethod, provider } =
-    account.credentials
+  const credentials = freshestCredentials(account)
+  const { refreshToken, clientId, clientSecret, region, authMethod, provider } = credentials
   const idp = resolveIdp(provider, authMethod, account.idp)
 
-  if (!accessToken && !refreshToken) throw new Error('账号缺少凭证')
+  if (!credentials.accessToken && !refreshToken) throw new Error('账号缺少凭证')
 
   const query = async (token: string): Promise<AccountSnapshot> => {
     const [userInfo, usage] = await Promise.all([
@@ -285,7 +313,7 @@ export async function checkAccountStatus(account: Account): Promise<AccountSnaps
       }),
       // profileArn 逐个候选试：必填但不能瞎补，Enterprise 补错会被判 Invalid token
       queryUsage(token, idp, {
-        profileArn: account.profileArn || account.credentials.profileArn,
+        profileArn: account.profileArn || credentials.profileArn,
         authMethod,
         provider: provider || account.idp,
         region
@@ -303,59 +331,145 @@ export async function checkAccountStatus(account: Account): Promise<AccountSnaps
     }
   }
 
+  const canRefresh = !!refreshToken && (authMethod === 'social' || (!!clientId && !!clientSecret))
+  const withCredentials = { ...account, credentials }
+
+  /** 续期并把新凭证附在快照上，渲染进程原样写入（库里已经落盘） */
+  const renew = async (): Promise<RefreshTokenResult> => {
+    try {
+      return await refreshAccountToken(withCredentials)
+    } catch (error) {
+      throw new Error(`Token 过期且刷新失败：${errorMessage(error)}`)
+    }
+  }
+  const attach = (snapshot: AccountSnapshot, renewed: RefreshTokenResult): AccountSnapshot => ({
+    ...snapshot,
+    accessToken: renewed.accessToken,
+    refreshToken: renewed.refreshToken,
+    expiresIn: renewed.expiresIn,
+    expiresAt: renewed.expiresAt,
+    credentialsUpdatedAt: renewed.credentialsUpdatedAt
+  })
+
+  // 已知快过期就先续：否则要把每个 ARN 候选都撞一遍 401/403 才轮到续期，白发好几个请求
+  const nearExpiry =
+    !credentials.accessToken ||
+    (credentials.expiresAt || 0) - Date.now() < ACCESS_TOKEN_MIN_REMAINING_MS
+  if (nearExpiry && canRefresh) {
+    const renewed = await renew()
+    try {
+      return attach(await query(renewed.accessToken), renewed)
+    } catch (error) {
+      const msg = errorMessage(error)
+      if (isBannedError(msg)) throw bannedError(msg)
+      throw error
+    }
+  }
+
   try {
-    if (!accessToken) throw new Error('HTTP 401: missing access token')
-    return await query(accessToken)
+    if (!credentials.accessToken) throw new Error('HTTP 401: missing access token')
+    return await query(credentials.accessToken)
   } catch (error) {
     const msg = errorMessage(error)
     if (isBannedError(msg)) throw bannedError(msg)
+    if (!isExpiredTokenError(msg) || !canRefresh) throw error
 
-    const canRefresh = !!refreshToken && (authMethod === 'social' || (!!clientId && !!clientSecret))
-    if (!msg.includes('401') || !canRefresh) throw error
-
-    const refreshed = await refreshWithCredentials({
-      refreshToken,
-      clientId,
-      clientSecret,
-      region,
-      authMethod
-    })
-    if (!refreshed.success || !refreshed.accessToken) {
-      throw new Error(`Token 过期且刷新失败：${refreshed.error || '未知错误'}`)
-    }
-
-    const snapshot = await query(refreshed.accessToken)
-    return {
-      ...snapshot,
-      accessToken: refreshed.accessToken,
-      refreshToken: refreshed.refreshToken,
-      expiresIn: refreshed.expiresIn ?? DEFAULT_EXPIRES_IN
+    const renewed = await renew()
+    try {
+      return attach(await query(renewed.accessToken), renewed)
+    } catch (retryError) {
+      const retryMsg = errorMessage(retryError)
+      if (isBannedError(retryMsg)) throw bannedError(retryMsg)
+      throw retryError
     }
   }
 }
 
 // ============ 刷新 Token ============
 
+/**
+ * 刷新时要用的凭证：渲染进程传来的与库里的，取 updatedAt 较新的那份。
+ *
+ * 渲染进程的账号对象可能是几百毫秒前的快照，库里也可能还没收到用户刚改的 token，
+ * 两边谁新用谁，才不会拿一个已经作废的 refreshToken 去换。
+ */
+function freshestCredentials(account: Account): AccountCredentials {
+  const stored = storedCredentialsOf(account.id)
+  if (!stored) return account.credentials
+  return (stored.updatedAt ?? 0) > (account.credentials.updatedAt ?? 0)
+    ? { ...stored }
+    : account.credentials
+}
+
+/**
+ * 请求期间库里的凭证已经被别的入口换新时，直接用那份，不把这次的失败报上去。
+ *
+ * 典型场景：两条刷新几乎同时拿着同一个旧 refreshToken 出发，先到的成功并轮换，
+ * 后到的必然收到 invalid_grant。这时账号其实是好的，标成 expired 就会被永久跳过。
+ */
+function credentialsRotatedSince(
+  id: string,
+  sent: Pick<AccountCredentials, 'refreshToken' | 'updatedAt'>
+): RefreshTokenResult | null {
+  const stored = storedCredentialsOf(id)
+  if (!stored || stored.refreshToken === sent.refreshToken || !stored.accessToken) return null
+  /*
+   * 库里那份必须比发出去的新。反过来的情况：用户刚在编辑弹窗里填了新 token、
+   * 渲染进程还没回存，库里是旧的——这时库里的值不是「被换新」，是「还没更新」，不能拿来顶替。
+   */
+  if ((stored.updatedAt ?? 0) <= (sent.updatedAt ?? 0)) return null
+  return {
+    accessToken: stored.accessToken,
+    refreshToken: stored.refreshToken,
+    expiresIn: Math.max(0, Math.round((stored.expiresAt - Date.now()) / 1000)),
+    expiresAt: stored.expiresAt,
+    credentialsUpdatedAt: stored.updatedAt ?? Date.now()
+  }
+}
+
 async function performRefreshAccountToken(account: Account): Promise<RefreshTokenResult> {
-  const { refreshToken, clientId, clientSecret, region, authMethod } = account.credentials
+  const sent = freshestCredentials(account)
+  const { refreshToken, clientId, clientSecret, region, authMethod } = sent
 
   const cred = { refreshToken, clientId, clientSecret, region, authMethod }
   assertRefreshCredentials(cred, '缺少 OIDC 刷新凭证（clientId / clientSecret）')
 
-  // 网络类失败重试几次；invalid_grant 之类的凭证问题不重试，避免白等
-  const result = await refreshWithRetry('刷新 Token', cred, 'Token 刷新失败')
+  let result: Awaited<ReturnType<typeof refreshWithRetry>>
+  try {
+    // 网络类失败重试几次；invalid_grant 之类的凭证问题不重试，避免白等
+    result = await refreshWithRetry('刷新 Token', cred, 'Token 刷新失败')
+  } catch (error) {
+    const rotated = credentialsRotatedSince(account.id, sent)
+    if (rotated) {
+      console.info(`[AccountService] ${account.email} 的凭证已被其它刷新换新，沿用新凭证`)
+      return rotated
+    }
+    throw error
+  }
 
-  return {
+  const now = Date.now()
+  const expiresIn = result.expiresIn ?? DEFAULT_EXPIRES_IN
+  const next: RefreshTokenResult = {
     accessToken: result.accessToken,
     refreshToken: result.refreshToken || refreshToken,
-    expiresIn: result.expiresIn ?? DEFAULT_EXPIRES_IN
+    expiresIn,
+    expiresAt: now + expiresIn * 1000,
+    credentialsUpdatedAt: now
   }
+  // 先落盘再返回：渲染进程回存之前退出或崩溃，新 refreshToken 也不会丢
+  patchAccountCredentials(account.id, {
+    accessToken: next.accessToken,
+    refreshToken: next.refreshToken,
+    expiresAt: next.expiresAt,
+    updatedAt: now
+  })
+  return next
 }
 
 /**
- * 同一账号的刷新去重：手动刷新与自动刷新可能几乎同时命中同一个账号，
+ * 同一账号的刷新去重：手动刷新、自动刷新、用量检测里的过期续期可能几乎同时命中同一个账号，
  * 各自带着同一份旧 refreshToken 发请求，先到的成功并轮换，后到的必然 401。
- * 这里让并发调用复用同一个 in-flight 结果。
+ * 这里让并发调用复用同一个 in-flight 结果。所有换 token 的路径都必须经过这里。
  */
 const refreshInFlight = new Map<string, Promise<RefreshTokenResult>>()
 

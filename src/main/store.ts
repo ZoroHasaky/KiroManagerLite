@@ -6,6 +6,8 @@ import { copyFileSync, existsSync, mkdirSync } from 'fs'
 import {
   DEFAULT_PRIMARY_COLOR,
   DEFAULT_SETTINGS,
+  type Account,
+  type AccountCredentials,
   type AccountStoreData,
   type AppSettings,
   type SubscriptionType
@@ -324,6 +326,71 @@ export function viewAccountData(): Readonly<AccountStoreData> {
 
 export async function setAccountData(data: AccountStoreData): Promise<void> {
   write('accountData', data)
+}
+
+/** 凭证的新旧顺序：没有 updatedAt 的老数据按 0 算，任何一次真实刷新都比它新 */
+function credentialsVersion(account: Account | undefined): number {
+  const value = Number(account?.credentials?.updatedAt)
+  return Number.isFinite(value) && value > 0 ? value : 0
+}
+
+/**
+ * 保存渲染进程提交的整张账号表，但凭证逐个账号取「新的那份」。
+ *
+ * 渲染进程的保存是防抖的整表快照，它和主进程刚落盘的刷新结果之间总有一段空窗：
+ * 删除账号、编辑弹窗、导入覆盖……任何一条路径拿着旧快照写回来，
+ * 都会把刚轮换的 refreshToken 盖回作废的旧值，账号下次刷新就失效。
+ * 在这唯一的写入口按 credentials.updatedAt 合并，就不用指望每个调用方都记得防。
+ *
+ * @returns 实际写入的数据；有账号的凭证被保留成库里的版本时，调用方据此回传给渲染进程
+ */
+export function saveAccountDataMerged(incoming: AccountStoreData): {
+  data: AccountStoreData
+  kept: number
+} {
+  const current = peek('accountData') as AccountStoreData | undefined
+  const stored = new Map((current?.accounts ?? []).map((account) => [account.id, account]))
+  let kept = 0
+  const accounts = incoming.accounts.map((account) => {
+    const existing = stored.get(account.id)
+    if (!existing || credentialsVersion(existing) <= credentialsVersion(account)) return account
+    kept++
+    return { ...account, credentials: existing.credentials }
+  })
+  const data: AccountStoreData = { ...incoming, accounts }
+  write('accountData', data)
+  return { data, kept }
+}
+
+/**
+ * 主进程刷新成功后立即把新凭证写进库，不等渲染进程回存。
+ *
+ * refreshToken 是轮换式的：新值一旦拿到，旧值就作废了。只交给渲染进程再防抖回存的话，
+ * 中间退出、崩溃、或者被一次旧快照覆盖，这个账号就永久失效。所以落盘这一步放在主进程，
+ * 合并写入照常攒 300ms（见 write），退出时 flushStore 兜底。
+ *
+ * 只改凭证字段；账号已被删除时什么也不做。
+ */
+export function patchAccountCredentials(
+  id: string,
+  patch: Partial<AccountCredentials> & { updatedAt: number }
+): void {
+  const current = peek('accountData') as AccountStoreData | undefined
+  if (!current || !Array.isArray(current.accounts)) return
+  const index = current.accounts.findIndex((account) => account.id === id)
+  if (index === -1) return
+  const target = current.accounts[index]
+  // 已经有更新的凭证（另一条刷新先落了盘）就不再回退
+  if (credentialsVersion(target) > patch.updatedAt) return
+  const accounts = current.accounts.slice()
+  accounts[index] = { ...target, credentials: { ...target.credentials, ...patch } }
+  write('accountData', { ...current, accounts })
+}
+
+/** 库里某个账号当前的凭证，给刷新前取「最新 refreshToken」用；不存在返回 undefined */
+export function storedCredentialsOf(id: string): Readonly<AccountCredentials> | undefined {
+  const current = peek('accountData') as AccountStoreData | undefined
+  return current?.accounts?.find((account) => account.id === id)?.credentials
 }
 
 /** 从主进程最新快照删除账号，避免渲染进程用旧整表覆盖刚写入的新凭证 */

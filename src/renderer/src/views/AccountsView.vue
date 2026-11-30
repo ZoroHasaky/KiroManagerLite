@@ -658,19 +658,27 @@ async function batch(kind: 'refresh' | 'check'): Promise<void> {
   const res = await accountsStore.runBatch(ids, kind, (done, total) => {
     batchProgress.value = `${label} ${done}/${total}`
   })
+  if (res.busy) {
+    message.destroy(key)
+    return void message.info(`「${accountsStore.task.label}」正在进行，请等它结束后再试`)
+  }
 
   /*
    * 刚手动刷过的账号理应是最新的，把扫描轨道往后顺延一轮：
    * 否则下一次扫描会立刻把它们重新收进池子，过一会儿又被刷一遍。
    * 勾选刷新的都是「用户认为该刷」的号，顺延不会漏掉别的东西。
+   * 用量的闲置轨道只在这批里有闲置账号时才顺延，见 scheduleUsageRefresh。
    */
   if (kind === 'refresh') accountsStore.scheduleKeyRefresh()
-  else accountsStore.scheduleUsageRefresh()
+  else accountsStore.scheduleUsageRefresh(ids)
 
   // 收尾时销毁进度提示再弹结果，避免复用同 key 带来的更新不确定性
   message.destroy(key)
-  if (res.failed) {
-    message.warning(`${label}完成：成功 ${res.success}，失败 ${res.failed}`)
+  if (res.failed || res.notRun?.length) {
+    message.warning(
+      `${label}完成：成功 ${res.success}，失败 ${res.failed}` +
+        (res.notRun?.length ? `，因上游限流 ${res.notRun.length} 个未执行，请稍后再试` : '')
+    )
     console.warn(res.messages)
   } else {
     message.success(`${label}完成：成功 ${res.success}`)

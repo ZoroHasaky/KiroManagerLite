@@ -6,6 +6,18 @@ export function errorMessage(error: unknown, fallback = ''): string {
 }
 
 /**
+ * 从错误文案里取 HTTP 状态码，没有则返回 undefined。
+ *
+ * 主进程抛出的接口错误统一是 `HTTP <status>: <响应体>` 的格式，跨 IPC 后只剩文案，
+ * 所以只能从文案里取。只认 `HTTP ` 后紧跟的三位数：响应体里的请求 ID、额度数字
+ * 也可能含 423 / 403 这类片段，直接 includes 会把它们误判成状态码。
+ */
+export function httpStatusOf(message: string): number | undefined {
+  const match = /\bHTTP (\d{3})\b/i.exec(String(message || ''))
+  return match ? Number(match[1]) : undefined
+}
+
+/**
  * 判断错误是否为「刷新凭证被服务端拒绝」。
  *
  * refreshToken 是轮换式的，任何一次刷新都会让旧值立即作废。拿作废的值再刷，
@@ -16,7 +28,8 @@ export function isCredentialRejected(message: string): boolean {
   const m = String(message || '').toLowerCase()
   if (m.includes('invalid_grant') || m.includes('bad credentials')) return true
   // 其余 4xx 需要同时带上凭证语义，避免把用量接口的普通 400 也算进来
-  if (!m.includes('401') && !m.includes('400')) return false
+  const status = httpStatusOf(m)
+  if (status !== 401 && status !== 400) return false
   return m.includes('credential') || m.includes('unauthorized') || m.includes('token')
 }
 
@@ -30,7 +43,7 @@ export function isCredentialRejected(message: string): boolean {
 export function isRateLimited(message: string): boolean {
   const m = String(message || '').toLowerCase()
   if (!m) return false
-  if (m.includes('429') || m.includes('too many requests')) return true
+  if (httpStatusOf(m) === 429 || m.includes('too many requests')) return true
   if (m.includes('throttl')) return true
   if (m.includes('rate limit') || m.includes('ratelimit')) return true
   if (m.includes('slow down') || m.includes('slowdown')) return true
@@ -62,10 +75,18 @@ export function isPermanentFailure(message: string): boolean {
    * 自动刷新——恰恰是限流最严重的时候，整批一起停刷，再也看不到额度恢复。
    */
   if (isRateLimited(m)) return false
+  const status = httpStatusOf(m)
   // 服务端故障同样是临时的
-  if (/\b5\d\d\b/.test(m) || m.includes('timeout') || m.includes('fetch failed')) return false
+  if (
+    (status !== undefined && status >= 500) ||
+    m.includes('timeout') ||
+    m.includes('超时') ||
+    m.includes('fetch failed')
+  ) {
+    return false
+  }
   if (isCredentialRejected(m)) return true
   if (m.includes('accountsuspended') || m.includes('suspended') || m.includes('banned')) return true
   // 到这里 403 只剩真正的权限问题（bearer token invalid / forbidden），重试无意义
-  return m.includes('403') || m.includes('forbidden')
+  return status === 403 || m.includes('forbidden')
 }

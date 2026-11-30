@@ -39,6 +39,13 @@ export interface AccountCredentials {
   authMethod?: AuthMethod
   provider?: IdpType
   profileArn?: string
+  /**
+   * 凭证最后一次被换新的时间戳（ms）：主进程刷新成功、或用户手动改了 refreshToken 时写入。
+   *
+   * 主进程收到渲染进程的整表保存时按它逐个账号比较，库里的更新就保留库里那份，
+   * 防止任何一份旧快照把刚轮换的 refreshToken 覆盖回作废的旧值。缺省按 0 处理。
+   */
+  updatedAt?: number
 }
 
 /** 奖励额度 */
@@ -322,6 +329,8 @@ export interface BatchResult {
   failed: number
   skipped: number
   messages: string[]
+  /** 因限流熔断而没有发出请求的 id，调用方决定放回池子还是告知用户 */
+  notRun?: string[]
 }
 
 // ============ IPC 结果 ============
@@ -340,6 +349,9 @@ export interface AccountSnapshot {
   accessToken?: string
   refreshToken?: string
   expiresIn?: number
+  /** 本次换了新 token 时由主进程给出，与已落盘的值一致，渲染进程原样写入 */
+  expiresAt?: number
+  credentialsUpdatedAt?: number
   profileArn?: string
   subscription: AccountSubscription
   usage: AccountUsage
@@ -363,6 +375,9 @@ export interface RefreshTokenResult {
   accessToken: string
   refreshToken: string
   expiresIn: number
+  /** 主进程落盘用的到期时间与凭证时间戳，渲染进程原样写入，两边保持一致 */
+  expiresAt: number
+  credentialsUpdatedAt: number
 }
 
 /** 在线登录拿到的原始凭证 */

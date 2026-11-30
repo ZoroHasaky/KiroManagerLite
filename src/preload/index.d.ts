@@ -49,7 +49,8 @@ export interface Api {
   md5: (text: string) => string
 
   loadAccounts: () => Promise<IpcResult<AccountStoreData>>
-  saveAccounts: (data: AccountStoreData) => Promise<IpcResult>
+  /** kept：有几个账号的凭证比提交的快照新、保存时保留了库里的版本 */
+  saveAccounts: (data: AccountStoreData) => Promise<IpcResult<{ kept: number }>>
   deleteAccounts: (ids: string[]) => Promise<IpcResult<{
     accounts: AccountStoreData
     removed: number

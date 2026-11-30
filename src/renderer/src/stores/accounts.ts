@@ -16,7 +16,7 @@ import {
   type SubscriptionType,
   type VerifyCredentialsInput
 } from '@shared/types'
-import { errorMessage, isCredentialRejected } from '@shared/errors'
+import { errorMessage, isCredentialRejected, isRateLimited } from '@shared/errors'
 import { reachedUsageLimit, shouldSkipAccountUsageRefresh } from '@shared/refreshPolicy'
 import { accountStageOf, type AccountStage } from '@shared/accountStage'
 import { DEFAULT_REGION } from '@shared/regions'
@@ -235,6 +235,23 @@ function drainRefreshPool(
   return taken
 }
 
+/**
+ * 把熔断时没来得及执行的账号放回队首，下一轮优先刷，FIFO 顺序不被打乱。
+ * 标记重新取当前值：不放回的话，这些账号要等下一次检测才能重新入池。
+ */
+function requeueFront(pool: RefreshPool, ids: string[], stampOf: PoolStampOf): number {
+  const entries: RefreshPoolEntry[] = []
+  for (const id of ids) {
+    if (pool.queued.has(id)) continue
+    const stamp = stampOf(id)
+    if (stamp === null) continue
+    entries.push({ id, stamp })
+    pool.queued.add(id)
+  }
+  pool.queue.unshift(...entries)
+  return entries.length
+}
+
 export const useAccountsStore = defineStore('accounts', () => {
   const settingsStore = useSettingsStore()
 
@@ -291,19 +308,50 @@ export const useAccountsStore = defineStore('accounts', () => {
   // ============ 持久化 ============
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
+  /** 最近一次已发出、还没返回的保存；删除前要等它落地 */
+  let saveInFlight: Promise<void> = Promise.resolve()
 
   function snapshotForStore(): AccountStoreData {
     return { version: 1, accounts: accounts.value, groups: groups.value }
+  }
+
+  /**
+   * 主进程保存时保留了库里更新的凭证（它刚刷新落盘，这份快照还没带上），
+   * 把这些账号的凭证拉回来，否则内存里留着旧 token，下次刷新会拿作废的值去换。
+   */
+  async function syncCredentialsFromMain(): Promise<void> {
+    const res = await window.api.loadAccounts()
+    if (!res.success || !res.data) return
+    const stored = new Map(res.data.accounts.map((a) => [a.id, a.credentials]))
+    let changed = false
+    const next = accounts.value.map((account) => {
+      const cred = stored.get(account.id)
+      if (!cred || (cred.updatedAt ?? 0) <= (account.credentials.updatedAt ?? 0)) return account
+      changed = true
+      return { ...account, credentials: cred }
+    })
+    if (changed) accounts.value = next
   }
 
   function persist(immediate = false): void {
     if (saveTimer) clearTimeout(saveTimer)
     const write = (): void => {
       saveTimer = null
-      void window.api.saveAccounts(toPlain(snapshotForStore()))
+      saveInFlight = window.api
+        .saveAccounts(toPlain(snapshotForStore()))
+        .then((res) => {
+          if (res.success && res.data?.kept) return syncCredentialsFromMain()
+        })
+        .catch((e) => console.error('[Account] 保存账号数据失败：', e))
     }
     if (immediate) write()
     else saveTimer = setTimeout(write, 600)
+  }
+
+  /** 把还在防抖里的保存立刻发出，并等它落地 */
+  async function flushPersist(): Promise<void> {
+    if (saveTimer) persist(true)
+    await saveInFlight
   }
 
   async function load(): Promise<void> {
@@ -904,11 +952,14 @@ export const useAccountsStore = defineStore('accounts', () => {
   ): Promise<{ removed: number; error?: string }> {
     const uniqueIds = [...new Set(ids.filter(Boolean))]
     if (!uniqueIds.length) return { removed: 0 }
-    // 删除必须以主进程最新快照为准；同时取消尚未发出的旧快照保存，避免删后回写复活。
-    if (saveTimer) {
-      clearTimeout(saveTimer)
-      saveTimer = null
-    }
+    /*
+     * 先把排着的保存发出去并等它落地，再删。
+     *
+     * 以前是直接取消排着的保存、删完整体换成主进程快照：被取消的那次保存里
+     * 有最近几百毫秒的修改（备注、刷新结果），会被一起丢掉。现在主进程按凭证版本合并，
+     * 旧快照也盖不掉新 token，所以先存后删是安全的。
+     */
+    await flushPersist()
     // 删除前记下邮箱写进日志，删完就查不到了；日志里写完整邮箱，不做隐私打码
     const removingSet = new Set(uniqueIds)
     const emails = accounts.value.filter((a) => removingSet.has(a.id)).map((a) => a.email)
@@ -916,7 +967,15 @@ export const useAccountsStore = defineStore('accounts', () => {
     if (!res.success || !res.data) {
       return { removed: 0, error: res.error || '删除账号失败' }
     }
-    accounts.value = res.data.accounts.accounts ?? []
+    /*
+     * 本地只摘掉被删的账号，不采用主进程快照：等待删除的这段时间里，
+     * 其它账号可能又有刷新结果写进了内存，整体替换会把它们冲掉。
+     */
+    accounts.value = accounts.value.filter((a) => !removingSet.has(a.id))
+    for (const id of uniqueIds) {
+      removeFromRefreshPool(keyRefreshPool, id)
+      removeFromRefreshPool(usageRefreshPool, id)
+    }
     selectedIds.value = selectedIds.value.filter((id) => !removingSet.has(id))
     if (res.data.removed) {
       console.warn(`[Account] 已删除 ${res.data.removed} 个账号（${emails.join('、')}）`)
@@ -931,6 +990,11 @@ export const useAccountsStore = defineStore('accounts', () => {
     const valid = items.filter((i) => i.refreshToken)
     if (valid.length === 0) {
       result.messages.push('没有解析到有效的 refreshToken')
+      return result
+    }
+    // 与 runBatch 共用全局任务状态，同一时间只允许一个
+    if (task.value.running) {
+      result.messages.push(`「${task.value.label}」正在进行，请等它结束后再导入`)
       return result
     }
 
@@ -1137,6 +1201,10 @@ export const useAccountsStore = defineStore('accounts', () => {
     if (!account) return
     // 积分变化日志由主进程去重：没变化的刷新不会落记录
     void window.api.recordUsagePoint(id, toPlain(snapshot.usage))
+    // 快照里带了新凭证，且不比内存里的旧（请求期间可能已有另一条刷新先写进来）
+    const takeCredentials =
+      !!snapshot.accessToken &&
+      (snapshot.credentialsUpdatedAt ?? Date.now()) >= (account.credentials.updatedAt ?? 0)
     updateAccount(id, {
       email: snapshot.email || account.email,
       userId: snapshot.userId ?? account.userId,
@@ -1147,42 +1215,73 @@ export const useAccountsStore = defineStore('accounts', () => {
       status: 'active',
       lastError: undefined,
       lastCheckedAt: Date.now(),
-      credentials: snapshot.accessToken
+      credentials: takeCredentials
         ? {
             ...account.credentials,
-            accessToken: snapshot.accessToken,
+            accessToken: snapshot.accessToken!,
             refreshToken: snapshot.refreshToken || account.credentials.refreshToken,
-            expiresAt: Date.now() + (snapshot.expiresIn ?? DEFAULT_EXPIRES_IN) * 1000
+            // 主进程已按这两个值落盘，原样写入，两边的版本才对得上
+            expiresAt:
+              snapshot.expiresAt ?? Date.now() + (snapshot.expiresIn ?? DEFAULT_EXPIRES_IN) * 1000,
+            updatedAt: snapshot.credentialsUpdatedAt ?? Date.now()
           }
         : account.credentials
     })
   }
 
+  /**
+   * 请求失败时要不要把失败写进账号。
+   *
+   * 请求期间凭证已被别的入口换新（refreshToken 变了），这次失败多半是拿旧值撞的
+   * invalid_grant，账号其实是好的；写进去会把它标成 expired 并永久跳过。
+   */
+  function failureStillRelevant(id: string, sentRefreshToken: string): boolean {
+    const latest = get(id)
+    return !!latest && latest.credentials.refreshToken === sentRefreshToken
+  }
+
+  /**
+   * 失败时的新状态。banned 只能由一次成功的刷新解除：被封账号再刷一次遇到网络错误，
+   * 不该被改成 error 后重新混进两个待刷新池。
+   */
+  function failureStatus(id: string, next: AccountStatus): AccountStatus {
+    return get(id)?.status === 'banned' && next !== 'banned' ? 'banned' : next
+  }
+
   async function refreshToken(id: string): Promise<{ ok: boolean; error?: string }> {
     const account = get(id)
     if (!account) return { ok: false, error: '账号不存在' }
+    const sentRefreshToken = account.credentials.refreshToken
 
     const res = await window.api.refreshAccountToken(toPlain(account))
     if (!res.success || !res.data) {
       // 凭证被拒和网络异常要区分状态，但错误文案一律保留接口原始返回，便于排查
       const raw = res.error || 'Token 刷新失败'
-      updateAccount(id, {
-        status: isCredentialRejected(raw) ? 'expired' : 'error',
-        lastError: raw,
-        lastCheckedAt: Date.now()
-      })
+      if (failureStillRelevant(id, sentRefreshToken)) {
+        updateAccount(id, {
+          status: failureStatus(id, isCredentialRejected(raw) ? 'expired' : 'error'),
+          lastError: raw,
+          lastCheckedAt: Date.now()
+        })
+      }
       return { ok: false, error: raw }
     }
 
     // 请求期间凭证可能已被其它入口更新过，这里重新取一次，
     // 否则展开的是 await 之前的旧 credentials，会把新值覆盖回去
     const latest = get(id) ?? account
+    // 库里已经有更新的凭证（另一条刷新后到先落），不倒退
+    if ((latest.credentials.updatedAt ?? 0) > res.data.credentialsUpdatedAt) {
+      removeFromRefreshPool(keyRefreshPool, id)
+      return { ok: true }
+    }
     updateAccount(id, {
       credentials: {
         ...latest.credentials,
         accessToken: res.data.accessToken,
         refreshToken: res.data.refreshToken,
-        expiresAt: Date.now() + res.data.expiresIn * 1000
+        expiresAt: res.data.expiresAt,
+        updatedAt: res.data.credentialsUpdatedAt
       },
       status: 'active',
       lastError: undefined
@@ -1195,16 +1294,20 @@ export const useAccountsStore = defineStore('accounts', () => {
   async function checkStatus(id: string): Promise<{ ok: boolean; error?: string }> {
     const account = get(id)
     if (!account) return { ok: false, error: '账号不存在' }
+    const sentRefreshToken = account.credentials.refreshToken
 
     const res = await window.api.checkAccountStatus(toPlain(account))
     if (!res.success || !res.data) {
       const raw = res.error || '用量刷新失败'
       const credentialGone = !res.banned && isCredentialRejected(raw)
-      updateAccount(id, {
-        status: res.banned ? 'banned' : credentialGone ? 'expired' : 'error',
-        lastError: raw,
-        lastCheckedAt: Date.now()
-      })
+      // 封禁是服务端对账号本身的结论，与用的哪份凭证无关，总要写进去
+      if (res.banned || failureStillRelevant(id, sentRefreshToken)) {
+        updateAccount(id, {
+          status: res.banned ? 'banned' : failureStatus(id, credentialGone ? 'expired' : 'error'),
+          lastError: raw,
+          lastCheckedAt: Date.now()
+        })
+      }
       return { ok: false, error: raw }
     }
     applySnapshot(id, res.data)
@@ -1214,17 +1317,36 @@ export const useAccountsStore = defineStore('accounts', () => {
   }
 
   /**
+   * 限流熔断：一批里已经完成的请求中，限流失败占到这个比例就停掉还没发出的那部分。
+   * 至少看过 RATE_LIMIT_MIN_SAMPLE 个结果才判断，避免头一两个碰巧被限流就整批停下。
+   */
+  const RATE_LIMIT_TRIP_RATIO = 0.3
+  const RATE_LIMIT_MIN_SAMPLE = 5
+
+  /**
    * 批量刷新密钥或用量。ids 决定入队顺序（并发执行，完成顺序不保证），
    * 调用方按界面排序传入即可让靠前的账号先开始。
    * onProgress 用于实时反馈进度，不传则静默执行。
+   *
+   * 同一时间只允许一个批量任务：task 是全局共享的，两批同时跑会让实际并发翻倍、
+   * 进度互相串，先结束的那批还会把 running 复位、放行下一轮自动刷新。
+   * 已有任务在跑时直接返回 busy，由调用方提示。
+   *
+   * 被限流到一定比例时停掉剩下的请求，没跑的 id 放在 notRun 里交还调用方。
    */
   async function runBatch(
     ids: string[],
     kind: 'refresh' | 'check',
     onProgress?: (done: number, total: number) => void
-  ): Promise<BatchResult> {
-    const result: BatchResult = { success: 0, failed: 0, skipped: 0, messages: [] }
+  ): Promise<BatchResult & { busy?: boolean }> {
+    const result: BatchResult & { busy?: boolean } = {
+      success: 0,
+      failed: 0,
+      skipped: 0,
+      messages: []
+    }
     if (ids.length === 0) return result
+    if (task.value.running) return { ...result, busy: true }
 
     task.value = {
       running: true,
@@ -1233,8 +1355,14 @@ export const useAccountsStore = defineStore('accounts', () => {
       total: ids.length,
       done: 0
     }
+    // 取回响应式代理再改：直接改赋值前的原始对象，界面上的进度不会跟着动
+    const run = task.value
 
     const concurrency = settingsStore.settings.concurrency
+    let rateLimited = 0
+    let finished = 0
+    let tripped = false
+    const notRun: string[] = []
 
     // running 必须在 finally 里复位：池子里任何一个任务抛异常都会让整个 runPool reject，
     // 一旦这里漏掉复位，task.running 会永久为 true，之后所有自动刷新都会被静默跳过
@@ -1243,6 +1371,10 @@ export const useAccountsStore = defineStore('accounts', () => {
         ids,
         concurrency,
         async (id) => {
+          if (tripped) {
+            notRun.push(id)
+            return
+          }
           // 单个账号的异常必须就地兜住：抛出去会中断所在的并发通道，
           // 该通道排队中的账号会被整批丢掉，表现为「一批里有些账号没刷新」
           try {
@@ -1251,24 +1383,42 @@ export const useAccountsStore = defineStore('accounts', () => {
             else {
               result.failed++
               result.messages.push(`${get(id)?.email ?? id}：${res.error}`)
+              if (isRateLimited(res.error || '')) rateLimited++
             }
           } catch (e) {
             result.failed++
             result.messages.push(`${get(id)?.email ?? id}：${errorMessage(e)}`)
           } finally {
-            task.value.done++
-            onProgress?.(task.value.done, ids.length)
+            finished++
+            run.done++
+            onProgress?.(run.done, ids.length)
+          }
+          if (
+            !tripped &&
+            finished >= RATE_LIMIT_MIN_SAMPLE &&
+            rateLimited / finished >= RATE_LIMIT_TRIP_RATIO
+          ) {
+            tripped = true
+            console.warn(
+              `[Account] ${run.label}被限流（${rateLimited}/${finished}），停止发出剩余请求`
+            )
           }
         },
         // 上游按突发流量限流，通道同帧起跑时一批里总有几个吃 403
         { staggerMs: 400 }
       )
     } finally {
-      task.value.running = false
+      // 只复位自己这一轮：不会误清别人的状态（runBatch 互斥，这里是第二道保险）
+      if (task.value === run) run.running = false
       persist(true)
       console.info(
-        `[Account] ${task.value.label}结束：共 ${ids.length}，成功 ${result.success}，失败 ${result.failed}`
+        `[Account] ${run.label}结束：共 ${ids.length}，成功 ${result.success}，失败 ${result.failed}` +
+          (notRun.length ? `，因限流未执行 ${notRun.length}` : '')
       )
+    }
+    if (notRun.length) {
+      result.notRun = notRun
+      result.messages.push(`上游限流，已暂停：${notRun.length} 个账号本轮未执行`)
     }
     return result
   }
@@ -1402,8 +1552,15 @@ export const useAccountsStore = defineStore('accounts', () => {
     const maxPercent = settingsStore.settings.usageRefreshMaxPercent
     const useCap = capEnabled && Number.isFinite(maxPercent) && maxPercent > 0
 
+    /*
+     * expired 不入池：它表示 refreshToken 已被服务端拒绝，拿同一个值再刷只会再被拒一次，
+     * 还白占每批的名额。用户改了 token、重新登录或手动刷新成功后状态会变，自然回到池里。
+     */
     const expiring = accounts.value.filter(
-      (a) => a.status !== 'banned' && a.credentials.expiresAt - Date.now() < windowMs
+      (a) =>
+        a.status !== 'banned' &&
+        a.status !== 'expired' &&
+        a.credentials.expiresAt - Date.now() < windowMs
     )
     const soon = expiring
       .filter((a) => !useCap || !reachedUsageLimit(a, maxPercent))
@@ -1414,11 +1571,7 @@ export const useAccountsStore = defineStore('accounts', () => {
      * 入池标记是「入池那一刻的 token 到期时间」；出队时比对账号当前的到期时间，
      * 变了说明中途被刷过，token 已经新鲜，直接丢弃不再刷一次。
      */
-    const added = enqueueRefreshPool(keyRefreshPool, soon, (id) => {
-      const account = get(id)
-      if (!account || !isRefreshableId(id)) return null
-      return account.credentials.expiresAt
-    })
+    const added = enqueueRefreshPool(keyRefreshPool, soon, keyStampOf)
 
     const pending = keyRefreshPool.queue.length
     if (!added && !pending) {
@@ -1482,16 +1635,44 @@ export const useAccountsStore = defineStore('accounts', () => {
      * 拿它当标记会让「手动刷失败」的账号被误判成已刷过而不再重试。lastUpdated
      * 只在解析成功响应时写入，失败时保持原值，语义正好。
      */
-    const added = enqueueRefreshPool(usageRefreshPool, ids, (id) => {
-      const account = get(id)
-      if (!account || !isRefreshableId(id)) return null
-      return account.usage.lastUpdated ?? 0
-    })
+    const added = enqueueRefreshPool(usageRefreshPool, ids, usageStampOf)
     const pending = usageRefreshPool.queue.length
     console.info(
       `[AutoRefresh] ${label}用量池检测完成：新入池 ${added} 个，池内待刷 ${pending} 个` +
         (skipped ? `（${skipped} 个封禁、凭证失效或已达阈值，未入池）` : '')
     )
+  }
+
+  /** 密钥池的入池标记：入池那一刻的 token 到期时间 */
+  function keyStampOf(id: string): number | null {
+    const account = get(id)
+    if (!account || !isRefreshableId(id)) return null
+    return account.credentials.expiresAt
+  }
+
+  /** 用量池的入池标记：用量数据的时间戳 */
+  function usageStampOf(id: string): number | null {
+    const account = get(id)
+    if (!account || !isRefreshableId(id)) return null
+    return account.usage.lastUpdated ?? 0
+  }
+
+  /**
+   * 一批被限流熔断后的收尾：没跑的放回队首，下一次池子刷新再往后推一个间隔。
+   * 限流期间按原节奏继续发只会让限流持续更久。
+   */
+  function backOffAfterRateLimit(
+    pool: RefreshPool,
+    notRun: string[] | undefined,
+    stampOf: PoolStampOf,
+    nextAt: Ref<number | null>,
+    intervalMs: () => number,
+    label: string
+  ): void {
+    if (!notRun?.length) return
+    const back = requeueFront(pool, notRun, stampOf)
+    if (nextAt.value !== null) nextAt.value += intervalMs()
+    console.warn(`[AutoRefresh] ${label}被限流：${back} 个放回队首，下次刷新顺延一个间隔`)
   }
 
   /**
@@ -1512,11 +1693,24 @@ export const useAccountsStore = defineStore('accounts', () => {
       `[AutoRefresh] 刷新密钥池：取 ${ids.length} 个，池内还剩 ${keyRefreshPool.queue.length} 个`
     )
     const res = await runBatch(ids, 'refresh')
+    if (res.busy) {
+      // 手动任务抢先占了位置：原样放回，等下一个 tick
+      requeueFront(keyRefreshPool, ids, keyStampOf)
+      return
+    }
     console.info(
       `[AutoRefresh] 密钥池刷新结束：成功 ${res.success}，失败 ${res.failed}，` +
         `耗时 ${Math.round((Date.now() - startedAt) / 1000)}s`
     )
     if (res.failed) console.warn('[AutoRefresh] 密钥池刷新失败明细：', res.messages)
+    backOffAfterRateLimit(
+      keyRefreshPool,
+      res.notRun,
+      keyStampOf,
+      nextKeyFlushAt,
+      keyFlushIntervalMs,
+      '密钥池'
+    )
   }
 
   /** 从用量池取一批去刷新，同上 */
@@ -1529,17 +1723,29 @@ export const useAccountsStore = defineStore('accounts', () => {
       `[AutoRefresh] 刷新用量池：取 ${ids.length} 个，池内还剩 ${usageRefreshPool.queue.length} 个`
     )
     const res = await runBatch(ids, 'check')
+    if (res.busy) {
+      requeueFront(usageRefreshPool, ids, usageStampOf)
+      return
+    }
     console.info(
       `[AutoRefresh] 用量池刷新结束：成功 ${res.success}，失败 ${res.failed}，` +
         `耗时 ${Math.round((Date.now() - startedAt) / 1000)}s`
     )
     if (res.failed) console.warn('[AutoRefresh] 用量池刷新失败明细：', res.messages)
+    backOffAfterRateLimit(
+      usageRefreshPool,
+      res.notRun,
+      usageStampOf,
+      nextUsageFlushAt,
+      usageFlushIntervalMs,
+      '用量池'
+    )
   }
 
-  /** 密钥池出队判断：账号还能刷、且入池后 token 没被换过 */
+  /** 密钥池出队判断：账号还能刷、凭证没被拒、且入池后 token 没被换过 */
   function stillNeededKey(id: string, stamp: number): boolean {
     const account = get(id)
-    if (!account || !isRefreshableId(id)) return false
+    if (!account || !isRefreshableId(id) || account.status === 'expired') return false
     // 到期时间变了 = 入池后被刷过，token 已经新鲜，不再重复刷
     return account.credentials.expiresAt === stamp
   }
@@ -1611,7 +1817,8 @@ export const useAccountsStore = defineStore('accounts', () => {
 
   /**
    * 该账号是否还能参与刷新：已删除、进了回收站、被封禁的都不该占池子名额。
-   * 不排除 expired——密钥刷新本身就是为了把过期凭证换新，排除它等于永不修复。
+   * expired 在这里不排除（用量池按 shouldSkipAccountUsageRefresh 另行跳过），
+   * 密钥池在 scanExpiringKeys / stillNeededKey 里单独排除它。
    */
   function isRefreshableId(id: string): boolean {
     const account = get(id)
@@ -1645,8 +1852,15 @@ export const useAccountsStore = defineStore('accounts', () => {
     ensureTick()
   }
 
-  /** 用量检测轨道重新计时，同上 */
-  function scheduleUsageRefresh(): void {
+  /**
+   * 用量检测轨道重新计时，同上。
+   *
+   * 闲置轨道只在这批里确实刷到了闲置账号时才顺延：12 小时的轨道被常规账号的
+   * 手动刷新反复推后，经常手动刷新的人会永远扫不到闲置账号。
+   *
+   * @param ids 本次手动刷新的账号；不传按「不含闲置账号」处理
+   */
+  function scheduleUsageRefresh(ids: string[] = []): void {
     appliedUsageInterval = settingsStore.settings.usageRefreshInterval
     appliedIdleInterval = settingsStore.settings.idleUsageRefreshInterval
     if (!settingsStore.settings.autoRefreshUsage) {
@@ -1654,10 +1868,17 @@ export const useAccountsStore = defineStore('accounts', () => {
       nextIdleUsageRefreshAt.value = null
       return
     }
-    markRan('usage')
-    markRan('idleUsage')
-    nextUsageRefreshAt.value = Date.now() + usageIntervalMs()
-    nextIdleUsageRefreshAt.value = Date.now() + idleUsageIntervalMs()
+    const touched = ids.map((id) => get(id)).filter((a): a is Account => !!a)
+    const hasRegular = touched.some((a) => accountStageOf(a) !== 'idle')
+    const hasIdle = touched.some((a) => accountStageOf(a) === 'idle')
+    if (hasRegular) {
+      markRan('usage')
+      nextUsageRefreshAt.value = Date.now() + usageIntervalMs()
+    }
+    if (hasIdle) {
+      markRan('idleUsage')
+      nextIdleUsageRefreshAt.value = Date.now() + idleUsageIntervalMs()
+    }
     ensureTick()
   }
 

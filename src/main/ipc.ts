@@ -79,7 +79,7 @@ import {
   getSettings,
   getStorePath,
   flushStore,
-  setAccountData,
+  saveAccountDataMerged,
   setSettings
 } from './store'
 import {
@@ -144,10 +144,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
   handle('accounts:load', () => ok(viewAccountData()))
 
   handle('accounts:save', async (_e, data: AccountStoreData) => {
-    await setAccountData(data)
+    /*
+     * 形状不对直接拒绝：accounts 缺失时下面的 pruneUsageHistory 会把全部积分日志当成
+     * 「账号已删」清空，渲染进程任何一次异常提交都会造成不可逆的数据丢失。
+     */
+    if (!data || !Array.isArray(data.accounts)) return fail('账号数据格式无效')
+    const { kept } = saveAccountDataMerged(data)
     // 账号被删掉后它的积分日志就没人看了，顺手清掉
-    pruneUsageHistory((data.accounts ?? []).map((a) => a.id))
-    return ok()
+    pruneUsageHistory(data.accounts.map((a) => a.id))
+    /*
+     * 有账号的凭证比这份快照新（主进程刚刷新落盘），保存时保留了库里的版本。
+     * 渲染进程据此重新拉一次凭证，否则它内存里还拿着旧 token，下次刷新会用作废的值。
+     */
+    return ok({ kept })
   })
 
   handle('accounts:delete', async (_e, ids: string[]) => {

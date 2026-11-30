@@ -1,6 +1,6 @@
 // Kiro / AWS 接口封装：token 刷新、用户信息、用量与积分
 import { encode, decode } from 'cbor-x'
-import { errorMessage } from '../shared/errors'
+import { errorMessage, httpStatusOf, isRateLimited } from '../shared/errors'
 import {
   AWS_SINGLE_ATTEMPT_HEADERS,
   KIRO_AUTH_BASE,
@@ -45,13 +45,16 @@ export interface TokenRefreshResult {
 }
 
 /**
- * 刷新端点上值得重试的状态码：只认标准的临时故障。
+ * 刷新端点上的失败值不值得重试。
  *
- * 不含 403/401：这两条在刷新端点上意味着凭证真的被拒（AWS OIDC 回 400 invalid_grant，
- * Kiro auth service 回 401 Bad credentials），重试只会得到同样结果。
+ * 标准临时故障（408/425/429/5xx）一律重试。401 与不带限流措辞的 403 是凭证真的被拒
+ * （AWS OIDC 回 400 invalid_grant，Kiro auth service 回 401 Bad credentials），重试只会得到同样结果。
+ * 但同一出口 IP 集中刷新时 Kiro 也会回 403，响应体里带着限流措辞，这种必须重试，
+ * 否则限流最重的时候整批账号直接变成刷新失败。
  */
-function isRetryableRefreshStatus(status: number): boolean {
+function isRetryableRefreshStatus(status: number, body: string): boolean {
   if (status === 408 || status === 425 || status === 429) return true
+  if (status === 403) return isRateLimited(body)
   return status >= 500
 }
 
@@ -71,10 +74,11 @@ async function postTokenRefresh(
       body: JSON.stringify(body)
     })
     if (!res.ok) {
+      const text = await res.text()
       return {
         success: false,
-        error: `HTTP ${res.status}: ${await res.text()}`,
-        retryable: isRetryableRefreshStatus(res.status)
+        error: `HTTP ${res.status}: ${text}`,
+        retryable: isRetryableRefreshStatus(res.status, text)
       }
     }
     const data = await res.json<{ accessToken: string; refreshToken?: string; expiresIn?: number }>()
@@ -85,6 +89,7 @@ async function postTokenRefresh(
       expiresIn: data.expiresIn
     }
   } catch (error) {
+    // 走到这里的都是网络层异常（超时、连接重置），交给 withRetry 按文案判断
     return { success: false, error: errorMessage(error) }
   }
 }
@@ -294,7 +299,8 @@ export async function getUsageAndLimits(
   } catch (error) {
     const msg = errorMessage(error)
     // CBOR 门户仅支持 BuilderId，Enterprise/IdC 会 401/403，回退 REST
-    if (msg.includes('401') || msg.includes('403')) {
+    const status = httpStatusOf(msg)
+    if (status === 401 || status === 403) {
       return restGetUsageLimits(accessToken, profileArn, region)
     }
     throw error
@@ -332,9 +338,12 @@ export async function listAvailableProfiles(accessToken: string, region?: string
  */
 export function isAuthScopeError(message: string): boolean {
   const m = message.toLowerCase()
+  // 限流的 403 不是授权维度的问题，换 ARN 只会再撞一次限流
+  if (isRateLimited(m)) return false
+  const status = httpStatusOf(m)
   return (
-    m.includes('403') ||
-    m.includes('401') ||
+    status === 403 ||
+    status === 401 ||
     m.includes('not authorized') ||
     m.includes('invalid token') ||
     m.includes('bearer token') ||
@@ -445,7 +454,13 @@ export function parseUsageResponse(res: UsageResponse): ParsedUsage {
   }
 }
 
-/** 判断错误是否代表账号被封禁 */
+/**
+ * 判断错误是否代表账号被封禁。
+ *
+ * 只认状态码 423 与 AccountSuspended 类型名，不能 includes('423')：
+ * 错误文案里带着最多 300 字的响应体，请求 ID、额度数字里出现 423 很常见，
+ * 误判一次账号就被永久标成封禁、再也不刷。
+ */
 export function isBannedError(message: string): boolean {
-  return message.includes('AccountSuspended') || message.includes('423')
+  return message.includes('AccountSuspended') || httpStatusOf(message) === 423
 }

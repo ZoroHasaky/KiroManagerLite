@@ -196,7 +196,14 @@ export async function httpStream(
   }
 }
 
-/** 带超时和代理的通用请求 */
+/**
+ * 带超时和代理的通用请求。
+ *
+ * 超时覆盖到响应体读完为止：只管到响应头的话，代理发完头就卡住的连接会让
+ * text() / json() 一直挂着，直到 undici 默认的 300 秒 bodyTimeout，
+ * 批量刷新的一个并发通道就被占住整整 5 分钟。
+ * 调用方不读响应体时计时器照常到点触发，abort 一个已经没人用的请求，无副作用。
+ */
 export async function httpRequest(
   url: string,
   options: {
@@ -208,7 +215,15 @@ export async function httpRequest(
 ): Promise<HttpResponse> {
   const { method = 'GET', headers, body, timeoutMs = 30_000 } = options
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs)
+  /** 读响应体：读完（或失败）就清掉计时器 */
+  const consume = async <T>(read: () => Promise<T>): Promise<T> => {
+    try {
+      return await read()
+    } finally {
+      clearTimeout(timer)
+    }
+  }
   try {
     const res = await undiciFetch(url, buildInit(method, headers, body, controller.signal))
     return {
@@ -216,11 +231,12 @@ export async function httpRequest(
       status: res.status,
       url: res.url,
       headers: res.headers,
-      text: () => res.text(),
-      json: <T>() => res.json() as Promise<T>,
-      arrayBuffer: () => res.arrayBuffer()
+      text: () => consume(() => res.text()),
+      json: <T>() => consume(() => res.json() as Promise<T>),
+      arrayBuffer: () => consume(() => res.arrayBuffer())
     }
-  } finally {
+  } catch (e) {
     clearTimeout(timer)
+    throw e
   }
 }

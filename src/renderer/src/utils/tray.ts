@@ -49,9 +49,16 @@ export function useTrayBridge(): void {
       .filter((account) => account.status !== 'banned')
       .map((account) => account.id)
     if (!ids.length) return void message.info('没有可刷新的账号')
+    // 托盘入口没有按钮禁用态可依赖，必须自己挡：和自动刷新叠在一起会让并发翻倍
     const res = await accountsStore.runBatch(ids, 'check')
-    if (res.failed) {
-      message.warning(`用量刷新完成：成功 ${res.success}，失败 ${res.failed}`)
+    if (res.busy) {
+      return void message.info(`「${accountsStore.task.label}」正在进行，请等它结束后再试`)
+    }
+    if (res.failed || res.notRun?.length) {
+      message.warning(
+        `用量刷新完成：成功 ${res.success}，失败 ${res.failed}` +
+          (res.notRun?.length ? `，因上游限流 ${res.notRun.length} 个未执行` : '')
+      )
     } else {
       message.success(`已刷新 ${res.success} 个账号的用量`)
     }
