@@ -759,6 +759,28 @@ function resetAll(): void {
       </ul>
     </a-card>
 
+    <a-card size="small" title="网络" style="margin-bottom: 16px">
+      <a-form v-bind="FORM_LAYOUT">
+        <a-form-item label="启用代理">
+          <SettingSwitch field="proxyEnabled" />
+        </a-form-item>
+        <a-form-item label="代理地址">
+          <a-input-group compact>
+            <a-input
+              v-model:value="proxyDraft"
+              placeholder="http://127.0.0.1:7890"
+              style="width: 300px"
+              @press-enter="saveProxy"
+            />
+            <a-button type="primary" @click="saveProxy">保存</a-button>
+          </a-input-group>
+          <div class="muted" style="font-size: 12px">
+            留空则回退到系统环境变量 HTTPS_PROXY / HTTP_PROXY；不读取 Windows 系统代理设置
+          </div>
+        </a-form-item>
+      </a-form>
+    </a-card>
+
     <a-card size="small" title="数据管理" style="margin-bottom: 16px">
       <a-form v-bind="FORM_LAYOUT">
         <a-form-item label="数据目录">
