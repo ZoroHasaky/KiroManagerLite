@@ -258,6 +258,25 @@ const allLinksSelected = computed(
   () => linkRows.value.length > 0 && linkSelected.value.size === linkRows.value.length
 )
 
+/** 快速勾选的常用数量 */
+const QUICK_PICK_COUNTS = [5, 10, 15, 20, 50] as const
+
+/**
+ * 按列表顺序勾选前 count 个，替换原有勾选。
+ *
+ * 跳过已生成成功的行：它们点「获取链接」时本来就会被跳过，勾上只会让实际执行的数量
+ * 少于所选数量。不够 count 个时有几个勾几个。
+ */
+function quickPickLinks(count: number): void {
+  if (linkRunning.value) return
+  const ids = linkRows.value
+    .filter((row) => row.state !== 'ok')
+    .slice(0, count)
+    .map((row) => row.account.id)
+  linkSelected.value = new Set(ids)
+  if (ids.length < count) message.info(`只有 ${ids.length} 个可勾选的账号，已全部勾选`)
+}
+
 // ============ 预约执行 ============
 
 /**
@@ -663,6 +682,19 @@ function startFreeSwitch(): void {
           >
             全选
           </a-checkbox>
+          <a-dropdown :disabled="linkRunning || !linkRows.length" :trigger="['click']">
+            <a-button size="small">
+              快速勾选
+              <DownOutlined />
+            </a-button>
+            <template #overlay>
+              <a-menu @click="({ key }: { key: string | number }) => quickPickLinks(Number(key))">
+                <a-menu-item v-for="count in QUICK_PICK_COUNTS" :key="count">
+                  前 {{ count }} 个
+                </a-menu-item>
+              </a-menu>
+            </template>
+          </a-dropdown>
           <span class="count-text">
             共 {{ linkRows.length }} 个未使用账号
             <template v-if="linkSelected.size">· 已选 {{ linkSelected.size }}</template>
