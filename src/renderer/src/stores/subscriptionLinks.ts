@@ -260,6 +260,32 @@ export const useSubscriptionLinksStore = defineStore('subscriptionLinks', () => 
   }
 
   /**
+   * 账号被删除后清掉它在这里的痕迹：结果、本轮队列、预约里的那一份。
+   *
+   * 不清的话预约到点会把这些号逐个判成「账号已被删除」报失败，
+   * 预约条上的数量也对不上。删到预约里一个不剩时整个预约取消。
+   * 运行中不处理：执行页面在运行时禁止删除，这里只是兜底。
+   *
+   * @returns 预约是否因此被取消
+   */
+  function forgetAccounts(ids: string[]): boolean {
+    if (running.value || !ids.length) return false
+    const removed = new Set(ids)
+    for (const id of ids) results.delete(id)
+    runIds.value = runIds.value.filter((id) => !removed.has(id))
+    const job = schedule.value
+    if (!job) return false
+    const left = job.ids.filter((id) => !removed.has(id))
+    if (left.length === job.ids.length) return false
+    if (!left.length) {
+      cancelSchedule()
+      return true
+    }
+    schedule.value = { ...job, ids: left }
+    return false
+  }
+
+  /**
    * 换套餐等场景：已生成的结果作废，回到待生成；预约一并取消。
    *
    * 这里直接清空结果：列表只展示还没拿到链接的账号，已经生成的行早已不在列表里，
@@ -287,6 +313,7 @@ export const useSubscriptionLinksStore = defineStore('subscriptionLinks', () => 
     stop,
     scheduleAt,
     cancelSchedule,
+    forgetAccounts,
     reset
   }
 })

@@ -9,7 +9,7 @@
  * 两件事都会改动上游状态，所以都串行执行（并发容易被判为异常活动），
  * 单个账号失败只记在它自己身上，不影响后续。
  */
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, h, nextTick, onMounted, ref, watch } from 'vue'
 import { message } from 'ant-design-vue'
 import dayjs, { type Dayjs } from 'dayjs'
 import {
@@ -18,6 +18,7 @@ import {
   CloseCircleFilled,
   CopyOutlined,
   CrownOutlined,
+  DeleteOutlined,
   DownOutlined,
   DownloadOutlined,
   FileExcelOutlined,
@@ -35,7 +36,7 @@ import { subscriptionLabel } from '@/utils/format'
 import { freshAccount } from '@/utils/freshAccount'
 import { toPlain } from '@/utils/ipc'
 import { now } from '@/utils/now'
-import { copyText } from '@/utils/ui'
+import { confirmDelete, copyText } from '@/utils/ui'
 import { errorMessage } from '@shared/errors'
 import { accountStageOf } from '@shared/accountStage'
 import type { Account, SubscriptionPlan, SwitchToFreeResult } from '@shared/types'
@@ -275,6 +276,58 @@ function quickPickLinks(count: number): void {
     .map((row) => row.account.id)
   linkSelected.value = new Set(ids)
   if (ids.length < count) message.info(`只有 ${ids.length} 个可勾选的账号，已全部勾选`)
+}
+
+/** 正在删除勾选账号：期间禁用删除按钮，避免确认框里连点 */
+const linkDeleting = ref(false)
+
+/**
+ * 彻底删除勾选的账号：和账号管理里的「彻底删除」是同一个操作，账号从本地数据里移除。
+ *
+ * 这里不提供「放入回收站」：回收站是账号管理的概念，从订阅页看不到它，
+ * 放进去的账号用户在这里找不回来，只会以为删掉了。
+ * 运行中禁止删除：队列已按开始时的勾选拍好快照，删掉其中的号会让执行与界面对不上。
+ */
+function removeSelectedLinks(): void {
+  if (linkRunning.value || linkDeleting.value) return
+  const ids = selectedLinkRows.value.map((row) => row.account.id)
+  if (!ids.length) return
+  const inSchedule = booked.value ? ids.filter((id) => booked.value!.ids.includes(id)).length : 0
+  confirmDelete({
+    title: `彻底删除 ${ids.length} 个账号`,
+    content: h('div', [
+      h(
+        'p',
+        { style: 'margin: 0 0 6px' },
+        '账号会从账号管理中一并删除，不进回收站，删除后无法恢复。建议先导出备份。'
+      ),
+      inSchedule
+        ? h(
+            'p',
+            { style: 'margin: 0' },
+            `其中 ${inSchedule} 个在当前预约里，会从预约中移除${
+              inSchedule === booked.value!.ids.length ? '，预约随之取消' : ''
+            }。`
+          )
+        : null
+    ]),
+    onOk: async () => {
+      linkDeleting.value = true
+      try {
+        const result = await accountsStore.removeAccounts(ids)
+        if (result.error) return void message.error(result.error)
+        const scheduleCancelled = linksStore.forgetAccounts(ids)
+        const next = new Set(linkSelected.value)
+        for (const id of ids) next.delete(id)
+        linkSelected.value = next
+        message.success(
+          `已删除 ${result.removed} 个账号${scheduleCancelled ? '，预约已取消' : ''}`
+        )
+      } finally {
+        linkDeleting.value = false
+      }
+    }
+  })
 }
 
 // ============ 预约执行 ============
@@ -699,6 +752,17 @@ function startFreeSwitch(): void {
             共 {{ linkRows.length }} 个未使用账号
             <template v-if="linkSelected.size">· 已选 {{ linkSelected.size }}</template>
           </span>
+          <a-button
+            v-if="linkSelected.size"
+            size="small"
+            danger
+            :disabled="linkRunning"
+            :loading="linkDeleting"
+            @click="removeSelectedLinks"
+          >
+            <template #icon><DeleteOutlined /></template>
+            删除（{{ linkSelected.size }}）
+          </a-button>
           <span class="spacer" />
           <span v-if="linkRunning" class="count-text">
             正在生成 {{ linkStat.ok + linkStat.fail + 1 }}/{{ linkStat.total }}
