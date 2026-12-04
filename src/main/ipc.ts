@@ -257,6 +257,17 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
     }
   })
 
+  // ============ 读取本机 Kiro 凭证（添加账号时预填）============
+  /*
+   * 只读，不改 IDE 的登录态。函数本身把「找不到 / 缺客户端注册」当成返回值里的
+   * error 字段而不是抛异常，这里转成统一的失败结构，界面才能按 res.error 提示。
+   */
+  handle('kiro:read-local-credentials', async () => {
+    const result = await readLocalKiroCredentials()
+    if ('error' in result) return fail(new Error(result.error))
+    return ok(result)
+  })
+
   // ============ 账号测活（真实对话）============
 
   handle('kiro:list-models', async (_e, input: Parameters<typeof listKiroModels>[0]) =>

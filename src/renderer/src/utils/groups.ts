@@ -1,6 +1,9 @@
 // 分组相关的公用小工具：账号列表的分组语义集中在这里
-import type { AccountGroup } from '@shared/types'
-import { groupIdsOf, isTrashed, type Groupable, type Trashable } from '@shared/itemGroups'
+//
+// 账号页已改用固定阶段 tab（见 shared/accountStage），建组 / 改名 / 拖动排序 /
+// 批量归组的界面都撤掉了，这里只留筛选这一个函数。
+// 分组数据本身仍然保留：老备份里带着 groupIds，恢复时要按它匹配。
+import { groupIdsOf, type Groupable } from '@shared/itemGroups'
 
 /**
  * 筛选里代表「未分组」的哨兵值。
@@ -8,36 +11,6 @@ import { groupIdsOf, isTrashed, type Groupable, type Trashable } from '@shared/i
  * 不必再为它单独加一个布尔开关。
  */
 export const UNGROUPED = '__none__'
-
-/** 按 order 升序排好的分组列表；order 缺失时按 0 处理 */
-export function sortGroups(groups: AccountGroup[] | undefined): AccountGroup[] {
-  return [...(groups ?? [])].sort((a, b) => (a.order ?? 0) - (b.order ?? 0))
-}
-
-/**
- * 统计各分组下的条目数，外加「未分组」一项，用于面板上的计数。
- * 一个条目属于多个分组时，每个分组各计一次；
- * 分组都已被删除的条目计入未分组，避免残留 id 让计数对不上。
- * 回收站里的条目不计入（它们不出现在正常列表里）。
- */
-export function countByGroup<T extends Groupable & Trashable>(
-  items: T[],
-  groups: AccountGroup[]
-): Record<string, number> {
-  const counts: Record<string, number> = { [UNGROUPED]: 0 }
-  for (const group of groups) counts[group.id] = 0
-  for (const item of items) {
-    if (isTrashed(item)) continue
-    let matched = false
-    for (const id of groupIdsOf(item)) {
-      if (counts[id] === undefined) continue
-      counts[id]++
-      matched = true
-    }
-    if (!matched) counts[UNGROUPED]++
-  }
-  return counts
-}
 
 /**
  * 分组筛选：所选分组里命中任一即可；UNGROUPED 表示「没有任何有效分组」。
@@ -56,24 +29,4 @@ export function matchesGroupFilter(
     hasValid = true
   }
   return !hasValid && selected.has(UNGROUPED)
-}
-
-/** 条目的有效分组（按分组顺序），供卡片展示多个分组标签 */
-export function groupsOfItem(item: Groupable, groups: AccountGroup[]): AccountGroup[] {
-  const ids = new Set(groupIdsOf(item))
-  return groups.filter((group) => ids.has(group.id))
-}
-
-/** 按给定顺序重排，order 重新按下标写死；漏掉的按原顺序补在后面 */
-export function reorderGroups(groups: AccountGroup[], orderedIds: string[]): AccountGroup[] {
-  const byId = new Map(groups.map((group) => [group.id, group]))
-  const next: AccountGroup[] = []
-  for (const id of orderedIds) {
-    const group = byId.get(id)
-    if (!group) continue
-    byId.delete(id)
-    next.push({ ...group, order: next.length })
-  }
-  for (const group of byId.values()) next.push({ ...group, order: next.length })
-  return next
 }

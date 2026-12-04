@@ -54,6 +54,7 @@ import {
 } from '@/utils/ui'
 import { ACCOUNT_STAGE_META, ACCOUNT_STAGES, type AccountStage } from '@shared/accountStage'
 import { isTrashed } from '@shared/itemGroups'
+import { paymentLinkAtOf } from '@shared/paymentLink'
 import type { Account, AccountDisplayMode } from '@shared/types'
 
 const accountsStore = useAccountsStore()
@@ -270,13 +271,37 @@ const gridLayout = computed(() => {
 })
 
 /**
- * 列表顺序：添加时间降序（新的在前）。
+ * 当前是否只看「待支付」这一种阶段。
  *
- * 排序菜单已从工具栏移除，排序方式固定成这一种：按加入时间，最新的在最前面。
+ * 阶段 tab 是单选，但筛选条件也可能由别处（主页告警跳转）写进来，
+ * 所以要求 stages 恰好只有这一项，判定条件才和用户看到的一致。
  */
-const sorted = computed(() =>
-  [...accountsStore.filtered].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+const pendingPaymentView = computed(
+  () =>
+    accountsStore.filter.stages.length === 1 &&
+    accountsStore.filter.stages[0] === 'pendingPayment'
 )
+
+/**
+ * 列表顺序。
+ *
+ * 默认按添加时间降序（新的在前）：排序菜单已从工具栏移除，排序方式固定成这一种。
+ *
+ * 「待支付」阶段例外：按提链时间升序（先提链的在上面）。支付链接 24 小时失效，
+ * 越早提的链接越先到期，把最急的排在最前面，用户从上往下处理就是先处理快过期的。
+ * 没有提链时间的旧数据（paymentLinkAt 是后补字段）排在有时间的后面，不参与比较。
+ */
+const sorted = computed(() => {
+  const list = [...accountsStore.filtered]
+  if (pendingPaymentView.value) {
+    return list.sort((a, b) => {
+      const left = paymentLinkAtOf(a) ?? Number.POSITIVE_INFINITY
+      const right = paymentLinkAtOf(b) ?? Number.POSITIVE_INFINITY
+      return left - right
+    })
+  }
+  return list.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+})
 
 /** 网格数据：账号卡片 + 末尾一张「添加账号」卡 */
 type GridItem = { kind: 'account'; account: Account } | { kind: 'add' }

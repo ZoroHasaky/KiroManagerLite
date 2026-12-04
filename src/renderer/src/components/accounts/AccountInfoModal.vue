@@ -27,7 +27,9 @@ import { displayEmail, displayNote } from '@/utils/display'
 import { toPlain } from '@/utils/ipc'
 import { copyText, notifyResult } from '@/utils/ui'
 import { accountStageOf, ACCOUNT_STAGE_META } from '@shared/accountStage'
+import { isPaymentLinkExpired, paymentLinkAtOf } from '@shared/paymentLink'
 import { regionLabel } from '@shared/regions'
+import { now } from '@/utils/now'
 import type { Account } from '@shared/types'
 
 const props = defineProps<{ account: Account | null }>()
@@ -69,6 +71,12 @@ const stage = computed(() =>
 )
 
 const paymentLink = computed(() => account.value?.paymentLink ?? '')
+
+/** 提链时间与是否过期：Stripe 结算链接 24 小时失效，详见 shared/paymentLink */
+const paymentLinkAt = computed(() => (account.value ? paymentLinkAtOf(account.value) : null))
+const paymentLinkExpired = computed(() =>
+  account.value ? isPaymentLinkExpired(account.value, now.value) : false
+)
 
 function toggleSold(): void {
   const target = account.value
@@ -270,6 +278,18 @@ async function act(kind: 'refresh' | 'check'): Promise<void> {
             <a-button type="link" size="small" danger @click="clearLink">清除</a-button>
           </template>
           <span v-else class="muted">未生成</span>
+        </a-descriptions-item>
+        <a-descriptions-item v-if="paymentLink" label="提链时间">
+          <template v-if="paymentLinkAt">
+            {{ formatDateTime(paymentLinkAt) }}
+            <a-tag v-if="paymentLinkExpired" color="red" :bordered="false" style="margin-left: 8px">
+              已过期
+            </a-tag>
+            <span v-else class="muted" style="margin-left: 8px">
+              （24 小时内有效）
+            </span>
+          </template>
+          <span v-else class="muted">未知（旧数据未记录）</span>
         </a-descriptions-item>
         <a-descriptions-item v-if="account.soldAt" label="出售时间">
           {{ formatDateTime(account.soldAt) }}

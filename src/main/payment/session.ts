@@ -93,11 +93,6 @@ export function shutdownPaymentSessionSync(): void {
   void closeBrowserQuietly(current.instance)
 }
 
-/** 当前是否有正在进行的支付会话 */
-export function hasPaymentSession(): boolean {
-  return !!active
-}
-
 /**
  * 支付浏览器的共享磁盘缓存目录。
  *

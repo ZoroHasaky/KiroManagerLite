@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.2.6-6c5ce7" alt="version">
-  <img src="https://img.shields.io/badge/updated-2026--11--23-2f9e44" alt="updated">
+  <img src="https://img.shields.io/badge/version-1.2.11-6c5ce7" alt="version">
+  <img src="https://img.shields.io/badge/updated-2026--12--04-2f9e44" alt="updated">
   <img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="platform">
   <img src="https://img.shields.io/badge/Vue-3-42b883" alt="vue">
@@ -30,18 +30,18 @@
 **添加与列表**
 
 - 五种添加方式：Google / GitHub 社交登录、AWS Builder ID 设备码、Enterprise IAM Identity Center SSO、OIDC 凭证、读取本机已登录的 Kiro 凭证
-- 搜索、按状态 / 订阅 / 登录方式 / 积分占比 / 导入时间范围（精确到时分秒）筛选、排序、多选与批量操作；上千账号用虚拟列表保持流畅
-- 自定义分组：新建 / 改名 / 删除、长按拖动排序，按分组（含「未分组」）多选筛选，可批量把选中账号移入或移出分组，卡片上直接显示分组标签
-- 卡片显示邮箱、昵称、备注、订阅档位、积分占比与 Token 剩余时间；备注可自己填，用于标记用途或来源
+- 搜索、按状态 / 订阅 / 登录方式 / 积分占比 / 导入时间范围（精确到时分秒）筛选、多选与批量操作；上千账号用虚拟列表保持流畅
+- 账号阶段 tab：未使用 / 待支付 / 已订阅 / 已出售 / 已闲置，固定五个阶段自动推导，不需要手工维护（原自定义分组已由阶段取代）
+- 卡片显示邮箱、备注、订阅档位、积分占比与 Token 剩余时间；备注可自己填，用于标记用途或来源
+- 「待支付」阶段的卡片显示提链时间，该阶段列表按提链时间升序排列（先提的在前，最先到期）；支付链接超过 24 小时会标出「支付链接过期」
 - 三种展示形态可切换并记住选择：卡片、卡片紧凑（收起额度明细）、列表（一排一个的横向长条，一屏能看几十个）
-- 详情抽屉展开订阅档位、积分构成、超额费率、Token 有效期与完整凭证，支持一键复制
+- 详情抽屉展开阶段、订阅档位、提链时间、积分构成、超额费率、Token 有效期与完整凭证，支持一键复制
 
 **刷新与检测**
 
 - 批量刷新 Token / 用量与积分，支持定时自动检测
 - 检测与刷新分成两条时间线：定时任务只判断「谁该刷」并把账号放进待刷新池，另一个任务按固定节奏从池里取几个真正去刷。
   同一出口 IP 短时间集中请求会被上游限流，把请求摊开是最直接的规避手段；密钥池与用量池各有独立的间隔与每批数量
-- 账号阶段（未使用 / 待支付 / 已订阅 / 已出售 / 已闲置）由订阅、支付链接与用量自动推导，不需要手工维护
 - 真实流式对话测活（卡片「信息」弹窗里的「测活」按钮）：实时看输出、随时中止。只有 runtime 面的真实对话才能暴露封禁账号；响应区可「查看完整响应」，列出发给官方的每次请求与原始返回（成功、失败、中止都能看）
 - 测活的模型改为可搜索的级联选择，二级是该模型自己的推理档位（Claude 系 low / medium / high / xhigh / max，GPT 系另有 none，没有这一层的模型不显示二级）；只选主模型时自动补上它的默认档位
 
@@ -130,7 +130,7 @@
   </a>
 </p>
 
-**最新版本：v1.2.6**（2026-11-23） · 变更详情见 [CHANGELOG.md](CHANGELOG.md)
+**最新版本：v1.2.11**（2026-12-04） · 变更详情见 [CHANGELOG.md](CHANGELOG.md)
 
 ### 选择对应的安装包
 
@@ -263,6 +263,8 @@ src/
     portalLocale.ts      内置浏览器地区：预设、归一化、Accept-Language
     subscription.ts      订阅档位归一
     modelSchema.ts       从模型 schema 解析推理档位并拼请求字段
+    accountStage.ts      账号阶段推导（未使用 / 待支付 / 已订阅 / 已出售 / 已闲置）
+    paymentLink.ts       支付链接有效期（24 小时）与提链时间
   main/
     index.ts             应用生命周期与窗口
     ipc.ts               IPC 注册与运行时设置下发
@@ -297,7 +299,7 @@ src/
     portalBar.ts         内置浏览器工具条用，与主窗口完全隔离
   renderer/src/
     stores/              Pinia：accounts / settings / subscriptionLinks / update
-    views/               Home / Accounts / Keys / Proxy / Tools / Logs / Settings / About
+    views/               Home / Accounts / Subscription / Pricing / Tools / Logs / Settings / About
     components/          layout、accounts、keys、proxy、tools、common
     utils/               格式化、打码、导入导出、图表、托盘桥接
 ```

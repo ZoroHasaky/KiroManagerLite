@@ -7,6 +7,7 @@ import {
   CreditCardOutlined,
   DeleteOutlined,
   EditOutlined,
+  ExclamationCircleOutlined,
   GlobalOutlined,
   InfoCircleOutlined,
   KeyOutlined,
@@ -29,6 +30,7 @@ import {
 } from '@/utils/format'
 import { displayEmail, displayNote } from '@/utils/display'
 import { accountStageOf, ACCOUNT_STAGE_META } from '@shared/accountStage'
+import { isPaymentLinkExpired, paymentLinkAtOf } from '@shared/paymentLink'
 import { now } from '@/utils/now'
 import type { Account, AccountDisplayMode } from '@shared/types'
 
@@ -102,6 +104,24 @@ const soldButIdle = computed(() => !!props.account.soldAt && stageKey.value === 
 const soldAtText = computed(() =>
   props.account.soldAt ? formatDateTime(props.account.soldAt) : ''
 )
+
+/**
+ * 提链时间与链接是否过期。
+ *
+ * 只在「待支付」阶段显示：其它阶段要么没有链接，要么链接已经不用管了
+ * （已订阅的款已付、已出售的号已出手）。
+ * 过期按 24 小时算（见 shared/paymentLink），现在时间取共享时钟，
+ * 到点会自动翻成过期，不必等一次数据刷新。
+ */
+const showLinkTime = computed(() => stageKey.value === 'pendingPayment')
+const linkAt = computed(() => paymentLinkAtOf(props.account))
+const linkExpired = computed(() => isPaymentLinkExpired(props.account, now.value))
+
+/**
+ * 提链时间的展示文案：当天只给时分秒，跨天补年月日（与用量更新时间同一口径）。
+ * 待支付列表按提链时间升序排在前面，配一行小字说明「这条链接是什么时候提的」。
+ */
+const linkAtText = computed(() => (linkAt.value ? formatCheckedAt(linkAt.value, now.value) : ''))
 
 /** 使用率百分比原始值，用量条与文案各自再做取整 */
 const rawPercent = computed(() => (props.account.usage.percentUsed || 0) * 100)
@@ -348,6 +368,29 @@ function onCardClick(): void {
         </span>
       </a-tooltip>
       <a-tag v-else :color="stage.color" :bordered="false" class="stage-tag">{{ stage.text }}</a-tag>
+      <!--
+        支付链接过期：Stripe 结算会话 24 小时失效，超过之后再打开只会看到「已过期」。
+        挂在阶段标签旁边而不是单独一行，是为了不改变卡片高度（虚拟滚动按行高定位）。
+      -->
+      <a-tooltip
+        v-if="showLinkTime && linkExpired"
+        :title="linkAt ? `支付链接提于 ${formatDateTime(linkAt)}，已超过 24 小时失效，请到订阅管理重新生成` : '支付链接已超过 24 小时失效，请到订阅管理重新生成'"
+      >
+        <a-tag color="red" :bordered="false" class="stage-tag link-expired-tag">
+          <ExclamationCircleOutlined class="stage-hint" />
+          支付链接过期
+        </a-tag>
+      </a-tooltip>
+      <!--
+        待支付时补一条提链时间：过期判定以 24 小时为界，用户需要看到起点才知道还剩多久。
+        与过期标签二选一——已经过期时时间已经写在提示里，再占一排标签只是挤占空间。
+      -->
+      <a-tooltip
+        v-else-if="showLinkTime && linkAt"
+        title="支付链接生成时间（Stripe 结算链接 24 小时后失效）"
+      >
+        <span class="link-time muted">提链 {{ linkAtText }}</span>
+      </a-tooltip>
       <!--
         已出售但已经被用起来的号会落到「已闲置」，这里补一个标记，
         否则会以为它还在待售。判定见 shared/accountStage。
@@ -628,6 +671,24 @@ function onCardClick(): void {
 .stage-hint {
   margin-left: 2px;
   font-size: 12px;
+}
+
+/*
+ * 「支付链接过期」：只在待支付阶段出现，紧跟在阶段标签后面。
+ * 列表模式那一排标签是 nowrap + overflow:hidden，给它 shrink:0 并放在同排靠后位置，
+ * 空间不够时宁可截掉别的标签也要留下这条提示。间距由 a-tag 自带的右外边距负责。
+ */
+.link-expired-tag {
+  flex: 0 0 auto;
+}
+
+/* 提链时间：与标签同排的纯文本，字号比标签小一档，读起来是标签的注释而不是新标签 */
+.link-time {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  font-size: 12px;
+  white-space: nowrap;
 }
 
 .subscription-tag:hover {

@@ -159,30 +159,8 @@ interface RawModel {
 }
 
 /**
- * 拉一次原始响应（不做字段映射），只用于自检：
- * 我们映射出的 KiroModelInfo 只是上游 Model schema 的一个子集，
- * 排查「某个上限/能力从哪来」时需要看未经加工的那份。
+ * 上游 Model schema → 我们用到的字段（OAuth 与 API Key 两条路返回的是同一份 schema）
  */
-export async function listRawKiroModels(input: {
-  accessToken: string
-  profileArn?: string
-  region?: string
-  idp?: string
-}): Promise<unknown> {
-  const params = new URLSearchParams({ origin: 'AI_EDITOR', maxResults: '50' })
-  for (const arn of await arnCandidatesFor(input.accessToken, input)) {
-    if (arn) params.set('profileArn', arn)
-    else params.delete('profileArn')
-    const res = await httpRequest(`${qEndpoint(input.region)}/ListAvailableModels?${params}`, {
-      method: 'GET',
-      headers: { ...authHeaders(input.accessToken), accept: 'application/json' }
-    })
-    if (res.ok) return res.json()
-  }
-  throw new Error('所有 profileArn 候选都被拒')
-}
-
-/** 上游 Model schema → 我们用到的字段；OAuth 与 API Key 两条路返回的是同一份 schema */
 function toModelInfo(m: RawModel & { modelId: string }): KiroModelInfo {
   return {
     modelId: m.modelId,

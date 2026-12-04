@@ -268,6 +268,12 @@ const VALID_SUBSCRIPTION_TYPES = new Set<string>([
 ] satisfies SubscriptionType[])
 
 /**
+ * 已对齐过的账号表（按对象身份记）。快照里的账号表只在写入时整体换新，
+ * 同一个对象对齐一次就够了；不记的话每次读取都要整表再扫一遍。
+ */
+const alignedTables = new WeakSet<AccountStoreData>()
+
+/**
  * 按 title 重新对齐订阅档位，就地改写并落盘。
  *
  * subscription.type 是从 title 派生出来的持久化值。磁盘上可能有 Power 账号存着
@@ -278,12 +284,6 @@ const VALID_SUBSCRIPTION_TYPES = new Set<string>([
  * 时跑一次，热重载或 store 状态被保留时根本不会执行。
  * 幂等；title 缺失时无判据，只把已废弃的档位归到 Free，其余保持原值。
  */
-/**
- * 已对齐过的账号表（按对象身份记）。快照里的账号表只在写入时整体换新，
- * 同一个对象对齐一次就够了；不记的话每次读取都要整表再扫一遍。
- */
-const alignedTables = new WeakSet<AccountStoreData>()
-
 function alignSubscriptionTypes(data: AccountStoreData): AccountStoreData {
   if (alignedTables.has(data)) return data
   alignedTables.add(data)

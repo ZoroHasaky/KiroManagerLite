@@ -1,6 +1,5 @@
 import { acceptHMRUpdate, defineStore } from 'pinia'
 import { computed, customRef, ref, type Ref } from 'vue'
-import { message } from 'ant-design-vue'
 import {
   DEFAULT_SETTINGS,
   type Account,
@@ -21,16 +20,10 @@ import { reachedUsageLimit, shouldSkipAccountUsageRefresh } from '@shared/refres
 import { accountStageOf, type AccountStage } from '@shared/accountStage'
 import { DEFAULT_REGION } from '@shared/regions'
 import { runPool } from '@/utils/format'
-import { countByGroup, matchesGroupFilter } from '@/utils/groups'
+import { matchesGroupFilter } from '@/utils/groups'
 import { runBatchQuery, type BatchQueryResult } from '@/utils/batchQuery'
 import { createScopedSearchText } from '@/utils/searchText'
-import {
-  groupIdsOf,
-  isTrashed,
-  sameGroupIds,
-  validGroupIdsOf,
-  withGroupIds
-} from '@shared/itemGroups'
+import { groupIdsOf, isTrashed, withGroupIds } from '@shared/itemGroups'
 import { toPlain } from '@/utils/ipc'
 import { isSocialIdp, normalizeIdp } from '@/utils/transfer'
 import { useSettingsStore } from './settings'
@@ -77,9 +70,6 @@ export interface AccountFilter {
    */
   queries: string[]
 }
-
-// 「未分组」哨兵值定义在 utils/groups，账号与 API Key 两边共用；这里转出去兼容既有引用
-export { UNGROUPED } from '@/utils/groups'
 
 /** 批量任务的进度状态，全局单例，同一时间只跑一件事 */
 export type AccountTaskType =
@@ -398,107 +388,20 @@ export const useAccountsStore = defineStore('accounts', () => {
   })
 
   // ============ 分组 ============
+  /*
+   * 分组只剩「读数」这一半：账号页已改用固定阶段 tab（见 shared/accountStage），
+   * 建组 / 改名 / 删除 / 拖排序 / 批量归组的界面都已撤掉，这里不再提供对应方法。
+   * groups 与账号上的 groupIds 仍然保留：老数据里带着它们，导出 / 导入要原样搬运，
+   * 筛选逻辑也还认 groupIds（由旧备份恢复出来的账号会命中）。
+   */
 
-  /** id -> 分组，供卡片取名与筛选判断已删除分组 */
+  /** id -> 分组，供筛选判断分组是否还存在（已删除分组的残留 id 按「未分组」处理） */
   const groupMap = computed(() => new Map(groups.value.map((g) => [g.id, g])))
-
-  /** 各分组下的账号数，外加「未分组」一项，用于面板上的计数（回收站里的不计） */
-  const groupCounts = computed(() => countByGroup(accounts.value, groups.value))
 
   /** 正常列表里的账号（不含回收站） */
   const liveAccounts = computed(() => accounts.value.filter((a) => !isTrashed(a)))
   /** 回收站里的账号数，显示在回收站按钮的角标上 */
   const trashedCount = computed(() => accounts.value.length - liveAccounts.value.length)
-
-  /** 新建分组；同名直接复用已有的那个，避免建出一堆重名分组 */
-  function addGroup(name: string): AccountGroup | null {
-    const label = name.trim()
-    if (!label) return null
-    const existing = groups.value.find((g) => g.name === label)
-    if (existing) return existing
-
-    const group: AccountGroup = {
-      id: crypto.randomUUID(),
-      name: label,
-      // 追加到末尾
-      order: groups.value.length ? Math.max(...groups.value.map((g) => g.order)) + 1 : 0
-    }
-    groups.value = [...groups.value, group]
-    persist()
-    return group
-  }
-
-  /** 改名；返回错误文案，成功为 null。和别的分组重名时拒绝，否则筛选里会出现两个同名分组 */
-  function renameGroup(id: string, name: string): string | null {
-    const label = name.trim()
-    if (!label) return '分组名称不能为空'
-    if (groups.value.some((g) => g.id !== id && g.name === label)) return `分组「${label}」已存在`
-    groups.value = groups.value.map((g) => (g.id === id ? { ...g, name: label } : g))
-    persist()
-    return null
-  }
-
-  /** 删除分组：同时把引用它的账号置回未分组，不留悬空 id */
-  function removeGroup(id: string): void {
-    // 顺手把 order 重排连续，否则删掉中间项后会留下空洞（0、2、3…）
-    groups.value = groups.value
-      .filter((g) => g.id !== id)
-      .map((g, index) => ({ ...g, order: index }))
-    // 只摘掉被删的这一个分组，账号的其它分组保持不变
-    let touched = false
-    const next = accounts.value.map((a) => {
-      const ids = groupIdsOf(a)
-      if (!ids.includes(id)) return a
-      touched = true
-      return withGroupIds(a, ids.filter((g) => g !== id))
-    })
-    if (touched) accounts.value = next
-    // 该分组若正被用于筛选，一并摘掉，否则列表会突然空掉
-    if (filter.value.groupIds.includes(id)) {
-      filter.value.groupIds = filter.value.groupIds.filter((g) => g !== id)
-    }
-    persist(true)
-  }
-
-  /** 按给定顺序重排（拖动排序后调用），order 重新按下标写死 */
-  function reorderGroups(orderedIds: string[]): void {
-    const byId = new Map(groups.value.map((g) => [g.id, g]))
-    const next: AccountGroup[] = []
-    orderedIds.forEach((id, index) => {
-      const g = byId.get(id)
-      if (g) {
-        next.push({ ...g, order: index })
-        byId.delete(id)
-      }
-    })
-    // 漏掉的（理论上不会有）按原顺序补在后面，避免丢分组
-    for (const g of byId.values()) next.push({ ...g, order: next.length })
-    groups.value = next
-    persist()
-  }
-
-  /**
-   * 批量设置分组：把所选账号的分组整体替换成 groupIds（可多个），空数组表示移出全部分组。
-   * 一次性换数组引用 + 单次 persist，避免逐个写盘。
-   */
-  function setGroupForAccounts(ids: string[], groupIds: string[]): number {
-    const target = new Set(ids.filter(Boolean))
-    if (!target.size) return 0
-    const wanted = groupIds.filter((id) => groupMap.value.has(id))
-    let changed = 0
-    const next = accounts.value.map((account) => {
-      if (!target.has(account.id)) return account
-      if (sameGroupIds(validGroupIdsOf(account, (id) => groupMap.value.has(id)), wanted)) return account
-      changed++
-      return withGroupIds(account, wanted)
-    })
-    if (changed) {
-      accounts.value = next
-      // 立即落盘：反代按分组选号时直接读主进程的数据，防抖 600ms 会让新成员晚一拍才生效
-      persist(true)
-    }
-    return changed
-  }
 
   /** 各搜索范围对应的字段，取值与缓存见 createScopedSearchText */
   const searchTextOf = createScopedSearchText<Account, AccountSearchScope>({
@@ -2047,15 +1950,9 @@ export const useAccountsStore = defineStore('accounts', () => {
     clearDowngrade,
     setSold,
     clearPaymentLink,
-    // 分组
+    // 分组（只读：账号页已改用固定阶段 tab，建组 / 归组的界面已撤掉）
     groups,
     groupMap,
-    groupCounts,
-    addGroup,
-    renameGroup,
-    removeGroup,
-    reorderGroups,
-    setGroupForAccounts,
     setTrashed,
     removeAccounts,
     importItems,
