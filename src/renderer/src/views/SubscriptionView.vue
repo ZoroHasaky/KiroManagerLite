@@ -53,6 +53,19 @@ function email(account: Account): string {
   return displayEmail(account.email, settingsStore.settings.privacyMode)
 }
 
+/** 邮箱悬停提示：打码时不把原文写进 title，否则打码就白做了 */
+function emailTip(account: Account): string {
+  return settingsStore.settings.privacyMode ? '点击复制邮箱' : `点击复制 ${account.email}`
+}
+
+/**
+ * 点邮箱复制邮箱（复制原文，与账号页一致），不走整行的勾选。
+ * 整行本来就点一下切换勾选，这里必须拦住冒泡，否则复制和勾选会同时发生。
+ */
+function copyEmail(account: Account): void {
+  copyText(account.email, '邮箱已复制')
+}
+
 // ============ 获取链接 ============
 
 interface LinkRow {
@@ -62,9 +75,18 @@ interface LinkRow {
   error?: string
 }
 
-/** 只处理「未使用」阶段的账号：已订阅的生成不了新链接，待支付/已闲置的不该再生成 */
+/**
+ * 只处理「未使用」阶段的账号：已订阅的生成不了新链接，待支付/已闲置的不该再生成。
+ *
+ * 按导入时间升序（createdAt 小的在前，即先导入的在上面、新导入的排最后）。
+ * 与账号页的「新在前」相反是故意的：这里是按顺序从上往下逐个生成的工作队列，
+ * 批量执行从上往下推进，新导入的号自然追加在队尾，
+ * 排在已跑过的位置中间会让人以为它们被跳过了。
+ */
 const unusedAccounts = computed(() =>
-  accountsStore.liveAccounts.filter((account) => accountStageOf(account) === 'unused')
+  accountsStore.liveAccounts
+    .filter((account) => accountStageOf(account) === 'unused')
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
 )
 
 /**
@@ -793,7 +815,10 @@ function startFreeSwitch(): void {
             />
             <div class="row-main">
               <div class="row-email">
-                {{ email(row.account) }}
+                <a-tooltip :title="emailTip(row.account)">
+                  <!-- 点邮箱只复制，@click.stop 拦下冒泡，否则整行会跟着切换勾选 -->
+                  <span class="email" @click.stop="copyEmail(row.account)">{{ email(row.account) }}</span>
+                </a-tooltip>
                 <a-tag :bordered="false" class="tier-tag">
                   {{ subscriptionLabel(row.account.subscription) }}
                 </a-tag>
@@ -890,14 +915,6 @@ function startFreeSwitch(): void {
 
       <!-- ============ 切换 Free ============ -->
       <a-tab-pane key="free" tab="切换 Free">
-        <a-alert
-          type="warning"
-          show-icon
-          class="page-alert"
-          message="把勾选账号的订阅切换到 Kiro Free。按 Stripe 规则，当前周期仍按原计划计费，下个周期起生效；已经是 Free、已安排切换或已设置不续费的账号结果会照实标出，不会真的重复提交。"
-          description="默认只列出「非 Free 且没有待生效切换」的账号。勾选「强制」后全部账号都会进入列表：适合本地记录与门户真实状态对不上时纠正（例如记录说切过但其实没生效，或本地仍显示付费档而门户上已是 Free）——每个账号都会向门户实查一次，结果以门户返回为准。"
-        />
-
         <div class="list-head">
           <a-checkbox
             :checked="allFreeSelected"
@@ -948,7 +965,10 @@ function startFreeSwitch(): void {
             />
             <div class="row-main">
               <div class="row-email">
-                {{ email(row.account) }}
+                <a-tooltip :title="emailTip(row.account)">
+                  <!-- 点邮箱只复制，@click.stop 拦下冒泡，否则整行会跟着切换勾选 -->
+                  <span class="email" @click.stop="copyEmail(row.account)">{{ email(row.account) }}</span>
+                </a-tooltip>
                 <a-tag :bordered="false" class="tier-tag">
                   {{ subscriptionLabel(row.account.subscription) }}
                 </a-tag>
@@ -1132,6 +1152,19 @@ function startFreeSwitch(): void {
   overflow: hidden;
   font-size: 13px;
   white-space: nowrap;
+}
+
+/* 邮箱可点复制：给出手型光标与悬停变色，和账号卡片上的邮箱一致 */
+.email {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 0.15s;
+}
+
+.email:hover {
+  color: var(--kal-primary);
 }
 
 .tier-tag {
