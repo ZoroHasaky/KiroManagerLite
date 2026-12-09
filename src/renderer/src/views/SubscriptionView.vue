@@ -66,6 +66,16 @@ function copyEmail(account: Account): void {
   copyText(account.email, '邮箱已复制')
 }
 
+/**
+ * 行内显示的添加时间（到分钟）。
+ *
+ * 列表按导入时间升序排列，把时间摆在邮箱旁边，顺序是否如预期一眼就能核对，
+ * 不用再回账号页的信息弹窗里逐个查。老数据没有 createdAt 时给占位符。
+ */
+function addedAtText(account: Account): string {
+  return account.createdAt ? dayjs(account.createdAt).format('YYYY-MM-DD HH:mm') : '-'
+}
+
 // ============ 获取链接 ============
 
 interface LinkRow {
@@ -725,13 +735,6 @@ function startFreeSwitch(): void {
           :message="plansError"
           description="套餐列表来自 Kiro 门户，需要至少一个凭证有效的账号才能查询。"
         />
-        <a-alert
-          v-else
-          type="info"
-          show-icon
-          class="page-alert"
-          message="为勾选的「未使用」账号生成所选档位的 Stripe 订阅链接，按列表顺序逐个生成，单个失败不影响后续。已有订阅的账号会判为失败。也可以预约一个时间点，到点自动执行一次（离开本页仍会执行，退出应用则失效）。"
-        />
 
         <!-- 预约信息条：已约好之后替代底部的「预约执行」按钮，随时可取消 -->
         <a-alert v-if="booked" type="success" show-icon class="page-alert booked-bar">
@@ -822,6 +825,7 @@ function startFreeSwitch(): void {
                 <a-tag :bordered="false" class="tier-tag">
                   {{ subscriptionLabel(row.account.subscription) }}
                 </a-tag>
+                <span class="added-at muted">{{ addedAtText(row.account) }}</span>
               </div>
               <a
                 v-if="row.url"
@@ -1171,6 +1175,16 @@ function startFreeSwitch(): void {
   flex: 0 0 auto;
   margin: 0;
   font-size: 11px;
+}
+
+/*
+ * 添加时间：跟在档位标签后面，不参与缩放（邮箱太长时先截断邮箱）。
+ * 数字用等宽字形，上下行的时间才对得齐。
+ */
+.added-at {
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 链接可点：默认灰色，悬停变主题色 */
