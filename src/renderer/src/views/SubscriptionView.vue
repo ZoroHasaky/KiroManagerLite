@@ -37,7 +37,7 @@ import { freshAccount } from '@/utils/freshAccount'
 import { toPlain } from '@/utils/ipc'
 import { now } from '@/utils/now'
 import { confirmDelete, copyText } from '@/utils/ui'
-import { errorMessage } from '@shared/errors'
+import { errorMessage, isRateLimited } from '@shared/errors'
 import { accountStageOf } from '@shared/accountStage'
 import type { Account, SubscriptionPlan, SwitchToFreeResult } from '@shared/types'
 
@@ -222,44 +222,94 @@ function priceText(plan: SubscriptionPlan): string {
   return `${plan.currency === 'USD' ? '$' : ''}${plan.amount}${plan.currency === 'USD' ? '' : ` ${plan.currency}`}`
 }
 
+/** 最多换几个账号试：够绕开一批死号，又不至于在全是死号时把上游刷一遍 */
+const PLAN_PROBE_LIMIT = 8
+
 /**
- * 查可开通档位：用任意一个有凭证的账号问一次即可。
- * 档位列表对所有账号是同一份（同一商户），不必每个账号各查一遍。
+ * 探测顺序：凭证健康的排前面，被封的不参与。
+ *
+ * 0 = token 还没过期，连刷新都不用发，最省事也最不容易失败；
+ * 1 = 状态正常但 token 过期，刷新一次多半就好；
+ * 2 = 状态是 expired / error / unknown：可能只是之前网络抖过，排在后面兜底。
+ */
+function probeCandidates(): Account[] {
+  const now = Date.now()
+  const rank = (account: Account): number => {
+    const tokenFresh = (account.credentials.expiresAt ?? 0) - now > 60_000
+    if (account.status === 'active') return tokenFresh ? 0 : 1
+    return 2
+  }
+  return accountsStore.liveAccounts
+    .filter((account) => account.status !== 'banned')
+    .sort((a, b) => rank(a) - rank(b))
+}
+
+/** 拿到档位列表后的落地：免费档没有结算链接，不列出来 */
+function applyPlans(all: SubscriptionPlan[]): void {
+  const previous = planType.value
+  plans.value = all.filter((plan) => plan.amount > 0)
+  /*
+   * 已经选过的档位还在列表里就保持不动，只在「没选过」或「原档位下线了」时才回落到第一项。
+   *
+   * 不能无条件取第一项：重新进页面会重跑一次 loadPlans，而预约里记的是预约当时选的那个档位。
+   * 无条件回落会让下拉显示成另一个档位、预约条却写着原来那个，
+   * 用户照着下拉点「获取链接」就会按错档位生成一批链接。
+   */
+  const stillAvailable = plans.value.some((plan) => plan.subscriptionType === previous)
+  if (!stillAvailable) planType.value = plans.value[0]?.subscriptionType ?? ''
+  if (!plans.value.length) plansError.value = '接口没有返回可开通的订阅档位'
+  // 档位真的变了（原档位下线）等同于用户换档，旧链接与预约都要作废
+  if (previous && planType.value !== previous) linksStore.reset()
+}
+
+/**
+ * 查可开通档位：档位列表对所有账号是同一份（同一商户），问一次即可。
+ *
+ * 但「问哪个账号」有讲究：以前固定拿列表第一个账号去问，它凭证失效就整页报错，
+ * 库里其他账号再正常也没用。现在按凭证健康程度排序（probeCandidates）、逐个试到成功为止。
  */
 async function loadPlans(): Promise<void> {
   plansError.value = ''
-  const probe = accountsStore.liveAccounts[0]
-  if (!probe) {
-    plansError.value = '还没有任何账号'
+  const candidates = probeCandidates()
+  if (!candidates.length) {
+    plansError.value = accountsStore.liveAccounts.length
+      ? '没有可以用来查询套餐的账号（剩下的账号都已被封禁）'
+      : '还没有任何账号'
     return
   }
+
   plansLoading.value = true
   try {
-    const account = await freshAccount(probe, (v) => (refreshingToken.value = v))
-    const res = await window.api.listSubscriptionPlans(toPlain(account))
-    if (!res.success || !res.data) {
-      plansError.value = res.error || '查询订阅档位失败'
+    const tried = candidates.slice(0, PLAN_PROBE_LIMIT)
+    let lastError = ''
+    let fetched: SubscriptionPlan[] | null = null
+
+    for (const candidate of tried) {
+      try {
+        const account = await freshAccount(candidate, (v) => (refreshingToken.value = v))
+        const res = await window.api.listSubscriptionPlans(toPlain(account))
+        if (res.success && res.data) {
+          fetched = res.data
+          break
+        }
+        lastError = res.error || '查询订阅档位失败'
+      } catch (cause) {
+        // 单个账号凭证失效（刷新被拒、门户 401）只说明它自己不行，换下一个接着问
+        lastError = errorMessage(cause)
+      }
+      // 限流时换账号也没用，只会越刷越糟：直接停手，把原因报出来
+      if (isRateLimited(lastError)) break
+    }
+
+    if (!fetched) {
+      plansError.value =
+        tried.length > 1 ? `已试过 ${tried.length} 个账号都失败：${lastError}` : lastError
       return
     }
-    // 免费档没有结算链接，不列出来
-    const previous = planType.value
-    plans.value = res.data.filter((plan) => plan.amount > 0)
-    /*
-     * 已经选过的档位还在列表里就保持不动，只在「没选过」或「原档位下线了」时才回落到第一项。
-     *
-     * 不能无条件取第一项：重新进页面会重跑一次 loadPlans，而预约里记的是预约当时选的那个档位。
-     * 无条件回落会让下拉显示成另一个档位、预约条却写着原来那个，
-     * 用户照着下拉点「获取链接」就会按错档位生成一批链接。
-     */
-    const stillAvailable = plans.value.some((plan) => plan.subscriptionType === previous)
-    if (!stillAvailable) planType.value = plans.value[0]?.subscriptionType ?? ''
-    if (!plans.value.length) plansError.value = '接口没有返回可开通的订阅档位'
-    // 档位真的变了（原档位下线）等同于用户换档，旧链接与预约都要作废
-    if (previous && planType.value !== previous) linksStore.reset()
-  } catch (cause) {
-    plansError.value = errorMessage(cause)
+    applyPlans(fetched)
   } finally {
     plansLoading.value = false
+    refreshingToken.value = false
   }
 }
 

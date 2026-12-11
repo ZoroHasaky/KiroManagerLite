@@ -13,8 +13,8 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.2.13-6c5ce7" alt="version">
-  <img src="https://img.shields.io/badge/updated-2026--12--09-2f9e44" alt="updated">
+  <img src="https://img.shields.io/badge/version-1.2.14-6c5ce7" alt="version">
+  <img src="https://img.shields.io/badge/updated-2026--12--11-2f9e44" alt="updated">
   <img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="platform">
   <img src="https://img.shields.io/badge/Vue-3-42b883" alt="vue">
@@ -130,7 +130,7 @@
   </a>
 </p>
 
-**最新版本：v1.2.13**（2026-12-09） · 变更详情见 [CHANGELOG.md](CHANGELOG.md)
+**最新版本：v1.2.14**（2026-12-11） · 变更详情见 [CHANGELOG.md](CHANGELOG.md)
 
 ### 选择对应的安装包
 
