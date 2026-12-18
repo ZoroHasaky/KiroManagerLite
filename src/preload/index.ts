@@ -40,6 +40,8 @@ const api = {
 
   /** 用该账号凭证在系统 Chrome 的无痕窗口打开 Kiro 官网后台 */
   openAccountPortal: (account: unknown) => invoke('accounts:open-portal', account),
+  /** 调官网 DeleteAccount 接口注销该 Kiro 账号（不开浏览器，不动本地数据） */
+  deletePortalAccount: (account: unknown) => invoke('accounts:portal-delete', account),
 
   /** 查订阅入口：已订阅返回账单管理链接，未订阅返回可开通档位 */
   getSubscriptionEntry: (account: unknown) => invoke('accounts:subscription-entry', account),

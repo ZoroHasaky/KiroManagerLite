@@ -4,7 +4,8 @@
  *
  * 两个 Tab 都是「勾选账号 → 批量执行」的形态，共用同一套列表与批量执行框架：
  *  - 获取链接：给「未使用」阶段的账号批量生成指定档位的 Stripe 结算链接；
- *  - 切换 Free：把非 Free 账号的订阅降到 Kiro Free。
+ *  - 切换 Free：把非 Free 账号的订阅降到 Kiro Free；
+ *  - 删除账号：在 Kiro 官网上注销「已出售」「已闲置」的账号。
  *
  * 两件事都会改动上游状态，所以都串行执行（并发容易被判为异常活动），
  * 单个账号失败只记在它自己身上，不影响后续。
@@ -38,14 +39,14 @@ import { toPlain } from '@/utils/ipc'
 import { now } from '@/utils/now'
 import { confirmDelete, copyText } from '@/utils/ui'
 import { errorMessage, isRateLimited } from '@shared/errors'
-import { accountStageOf } from '@shared/accountStage'
+import { ACCOUNT_STAGE_META, accountStageOf, type AccountStage } from '@shared/accountStage'
 import type { Account, SubscriptionPlan, SwitchToFreeResult } from '@shared/types'
 
 const accountsStore = useAccountsStore()
 const settingsStore = useSettingsStore()
 const linksStore = useSubscriptionLinksStore()
 
-type TabKey = 'links' | 'free'
+type TabKey = 'links' | 'free' | 'delete'
 const activeTab = ref<TabKey>('links')
 
 /** 隐私模式下邮箱打码 */
@@ -723,6 +724,143 @@ function startFreeSwitch(): void {
   }
   void startFreeBatch()
 }
+
+// ============ 删除账号 ============
+
+interface DeleteRow extends BatchRow {
+  account: Account
+}
+
+/** 只有卖掉或用废的号才能在官网注销：其它阶段还在流转中，误删代价太大 */
+const DELETABLE_STAGES: AccountStage[] = ['sold', 'idle']
+
+const deletableAccounts = computed(() =>
+  accountsStore.liveAccounts.filter((account) =>
+    DELETABLE_STAGES.includes(accountStageOf(account))
+  )
+)
+
+const deleteRows = ref<DeleteRow[]>([])
+const deleteListRef = ref<HTMLElement | null>(null)
+const deleteSelected = ref<Set<string>>(new Set())
+
+/**
+ * 官网删除成功后是否顺带从本地移除。
+ * 默认移除：Kiro 侧账号没了，本地凭证就是死数据；关掉则留在本地（例如想先导出备份）。
+ */
+const removeLocalAfterDelete = ref(true)
+
+/**
+ * 行跟着可删账号重建，但复用已有行对象（执行状态挂在行上，useBatchRun 的队列快照也引用它们）。
+ * 已有结果的行即使阶段变了也先留着，别让正在看的结果凭空消失；本地移除的账号自然离场。
+ */
+watch(
+  [deletableAccounts, () => accountsStore.liveAccounts],
+  ([eligible]) => {
+    const existing = new Map(deleteRows.value.map((row) => [row.account.id, row]))
+    const next: DeleteRow[] = []
+    for (const account of eligible) {
+      const row = existing.get(account.id)
+      if (row) row.account = account
+      next.push(row ?? { account, state: 'pending' })
+      existing.delete(account.id)
+    }
+    for (const row of existing.values()) {
+      const fresh = accountsStore.get(row.account.id)
+      if (row.state === 'pending' || !fresh) continue
+      row.account = fresh
+      next.push(row)
+    }
+    deleteRows.value = next
+    const valid = new Set(next.map((row) => row.account.id))
+    deleteSelected.value = new Set([...deleteSelected.value].filter((id) => valid.has(id)))
+  },
+  { immediate: true }
+)
+
+const selectedDeleteRows = computed(() =>
+  deleteRows.value.filter((row) => deleteSelected.value.has(row.account.id))
+)
+
+/** 会被执行的勾选项：官网已删成功的会被 useBatchRun 跳过，不算进按钮数量 */
+const runnableDeleteCount = computed(
+  () => selectedDeleteRows.value.filter((row) => row.state !== 'ok').length
+)
+
+const deleteBatch = useBatchRun({
+  rows: selectedDeleteRows,
+  listRef: deleteListRef,
+  messageKey: 'subscription-delete-abort',
+  async runOne(row) {
+    const res = await window.api.deletePortalAccount(toPlain(await freshAccount(row.account)))
+    if (!res.success || !res.data) {
+      row.state = 'fail'
+      row.error = res.error || '删除失败'
+      return
+    }
+    if (!res.data.success) {
+      row.state = 'fail'
+      row.error = res.data.error || '删除失败'
+      return
+    }
+    row.state = 'ok'
+    if (!removeLocalAfterDelete.value) return
+    const removed = await accountsStore.removeAccounts([row.account.id])
+    // 官网那边已经删掉了，本地没移除成功也算成功，只把原因写在行上
+    if (removed.error) row.error = `官网已删除，本地移除失败：${removed.error}`
+  }
+})
+
+/** 同 link 那套写法：解构出 ref 才能在模板里自动解包 */
+const {
+  running: deleteRunning,
+  aborted: deleteAborted,
+  stat: deleteStat,
+  start: startDeleteBatch,
+  abort: abortDeleteBatch
+} = deleteBatch
+
+function toggleDelete(id: string): void {
+  // 运行中不改勾选：队列已按开始时的勾选拍好快照
+  if (deleteRunning.value) return
+  const next = new Set(deleteSelected.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  deleteSelected.value = next
+}
+
+function selectAllDelete(checked: boolean): void {
+  if (deleteRunning.value) return
+  deleteSelected.value = checked ? new Set(deleteRows.value.map((row) => row.account.id)) : new Set()
+}
+
+const allDeleteSelected = computed(
+  () => deleteRows.value.length > 0 && deleteSelected.value.size === deleteRows.value.length
+)
+
+/** 官网注销不可恢复，必须二次确认 */
+function startPortalDelete(): void {
+  const count = runnableDeleteCount.value
+  if (!count) return
+  confirmDelete({
+    title: `在 Kiro 官网删除 ${count} 个账号`,
+    content: h('div', [
+      h(
+        'p',
+        { style: 'margin: 0 0 6px' },
+        '会逐个调用 Kiro 官网的删除账号接口（与设置页里「Delete account」效果相同），不打开浏览器。Kiro 侧的账号删除后无法恢复。'
+      ),
+      h(
+        'p',
+        { style: 'margin: 0' },
+        removeLocalAfterDelete.value
+          ? '删除成功的账号会同时从本地移除。'
+          : '删除成功的账号仍保留在本地。'
+      )
+    ]),
+    onOk: () => void startDeleteBatch()
+  })
+}
 </script>
 
 <template>
@@ -1066,6 +1204,113 @@ function startFreeSwitch(): void {
           >
             <template #icon><ThunderboltOutlined /></template>
             切换 Free（{{ selectedFreeRows.length }}）
+          </a-button>
+        </div>
+      </a-tab-pane>
+
+      <!-- ============ 删除账号 ============ -->
+      <a-tab-pane key="delete" tab="删除账号">
+        <div class="list-head">
+          <a-checkbox
+            :checked="allDeleteSelected"
+            :indeterminate="deleteSelected.size > 0 && !allDeleteSelected"
+            :disabled="deleteRunning"
+            @change="selectAllDelete(($event.target as HTMLInputElement).checked)"
+          >
+            全选
+          </a-checkbox>
+          <a-checkbox v-model:checked="removeLocalAfterDelete" :disabled="deleteRunning">
+            成功后从本地移除
+          </a-checkbox>
+          <span class="count-text">
+            共 {{ deleteRows.length }} 个已出售 / 已闲置账号
+            <template v-if="deleteSelected.size">· 已选 {{ deleteSelected.size }}</template>
+          </span>
+          <span class="spacer" />
+          <span v-if="deleteRunning" class="count-text">
+            正在删除 {{ deleteStat.ok + deleteStat.fail + 1 }}/{{ deleteStat.total }}
+          </span>
+          <a-tag v-if="deleteStat.ok" color="green" :bordered="false">
+            成功 {{ deleteStat.ok }}
+          </a-tag>
+          <a-tag v-if="deleteStat.fail" color="red" :bordered="false">
+            失败 {{ deleteStat.fail }}
+          </a-tag>
+        </div>
+
+        <div ref="deleteListRef" class="row-list">
+          <div
+            v-for="(row, index) in deleteRows"
+            :key="row.account.id"
+            :data-row-index="index"
+            class="row clickable"
+            :class="[row.state, { 'is-selected': deleteSelected.has(row.account.id) }]"
+            @click="toggleDelete(row.account.id)"
+          >
+            <!-- 复选框自己会派发 change，再冒泡到整行就会连着切两次，这里拦下 -->
+            <a-checkbox
+              :checked="deleteSelected.has(row.account.id)"
+              :disabled="deleteRunning"
+              @click.stop
+              @change="toggleDelete(row.account.id)"
+            />
+            <div class="row-main">
+              <div class="row-email">
+                <a-tooltip :title="emailTip(row.account)">
+                  <!-- 点邮箱只复制，@click.stop 拦下冒泡，否则整行会跟着切换勾选 -->
+                  <span class="email" @click.stop="copyEmail(row.account)">{{ email(row.account) }}</span>
+                </a-tooltip>
+                <a-tag
+                  :color="ACCOUNT_STAGE_META[accountStageOf(row.account)].color"
+                  :bordered="false"
+                  class="tier-tag"
+                >
+                  {{ ACCOUNT_STAGE_META[accountStageOf(row.account)].text }}
+                </a-tag>
+                <a-tag :bordered="false" class="tier-tag">
+                  {{ subscriptionLabel(row.account.subscription) }}
+                </a-tag>
+              </div>
+            </div>
+            <div class="row-state">
+              <template v-if="row.state === 'pending'">
+                <span class="muted">等待删除</span>
+              </template>
+              <template v-else-if="row.state === 'running'">
+                <a-spin size="small" />
+                <span class="running-text">删除中</span>
+              </template>
+              <template v-else-if="row.state === 'ok'">
+                <CheckCircleFilled class="ok-icon" />
+                <span class="ok-text" :title="row.error">{{ row.error || '官网已删除' }}</span>
+              </template>
+              <template v-else>
+                <CloseCircleFilled class="fail-icon" />
+                <span class="fail-text" :title="row.error">{{ row.error }}</span>
+              </template>
+            </div>
+          </div>
+
+          <div v-if="!deleteRows.length" class="empty muted">
+            没有「已出售」或「已闲置」的账号
+          </div>
+        </div>
+
+        <div class="footer">
+          <span class="spacer" />
+          <a-button v-if="deleteRunning" danger :loading="deleteAborted" @click="abortDeleteBatch">
+            <template v-if="!deleteAborted" #icon><StopOutlined /></template>
+            {{ deleteAborted ? '正在中止' : '中止' }}
+          </a-button>
+          <a-button
+            v-else
+            type="primary"
+            danger
+            :disabled="!runnableDeleteCount"
+            @click="startPortalDelete"
+          >
+            <template #icon><DeleteOutlined /></template>
+            删除账号（{{ runnableDeleteCount }}）
           </a-button>
         </div>
       </a-tab-pane>

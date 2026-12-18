@@ -63,6 +63,8 @@ export interface Api {
   ) => Promise<IpcResult<AccountSnapshot> & { banned?: boolean }>
   /** 用该账号凭证在系统 Chrome 的无痕窗口打开 Kiro 官网后台 */
   openAccountPortal: (account: Account) => Promise<IpcResult<{ url: string; browser: string }>>
+  /** 调官网 DeleteAccount 接口注销该 Kiro 账号（不开浏览器，不动本地数据） */
+  deletePortalAccount: (account: Account) => Promise<IpcResult<{ success: boolean; error?: string }>>
   /** 查订阅入口：已订阅返回 Stripe 账单管理链接，未订阅返回可开通档位 */
   getSubscriptionEntry: (account: Account) => Promise<IpcResult<SubscriptionEntry>>
   /** 为指定档位生成 Stripe 结算链接；rejectSubscribed 为真时已订阅的账号直接报错 */
