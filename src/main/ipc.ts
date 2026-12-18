@@ -12,6 +12,7 @@ import { extname, join } from 'path'
 import { checkAccountStatus, refreshAccountToken, verifyCredentials } from './accountService'
 import { openInAppUrl } from './kiroPortal'
 import { openAccountPortal } from './externalPortal'
+import { deleteAccountViaPortal } from './portalDelete'
 import { createSubscriptionCheckout, getSubscriptionEntry, listSubscriptionPlans } from './kiroSubscription'
 import {
   closePaymentSession,
@@ -193,6 +194,11 @@ export function registerIpc(getWindow: () => BrowserWindow | null): void {
 
   handle('accounts:open-portal', async (_e, account: Account) =>
     ok(await openAccountPortal(account))
+  )
+
+  /** 在官网上删除该账号（Kiro 侧注销，不动本地数据） */
+  handle('accounts:portal-delete', async (_e, account: Account) =>
+    ok(await deleteAccountViaPortal(account))
   )
 
   // ============ 订阅 ============

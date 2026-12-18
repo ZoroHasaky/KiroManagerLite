@@ -3,6 +3,7 @@ import { computed, h, nextTick, ref, toRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { message } from 'ant-design-vue'
 import {
+  BranchesOutlined,
   CrownOutlined,
   DeleteOutlined,
   DisconnectOutlined,
@@ -33,6 +34,7 @@ import ImportAccountsModal from '@/components/accounts/ImportAccountsModal.vue'
 import ExportAccountsModal from '@/components/accounts/ExportAccountsModal.vue'
 import EditAccountModal from '@/components/accounts/EditAccountModal.vue'
 import BatchNoteModal from '@/components/common/BatchNoteModal.vue'
+import BatchModelsModal from '@/components/accounts/BatchModelsModal.vue'
 import { useRangeSelect } from '@/utils/rangeSelect'
 import AccountInfoModal from '@/components/accounts/AccountInfoModal.vue'
 import AccountTestModal from '@/components/accounts/AccountTestModal.vue'
@@ -76,6 +78,7 @@ function openImport(): void {
 }
 const exportOpen = ref(false)
 const batchNoteOpen = ref(false)
+const batchModelsOpen = ref(false)
 
 const router = useRouter()
 
@@ -888,6 +891,10 @@ async function batch(kind: 'refresh' | 'check'): Promise<void> {
                 <EditOutlined />
                 批量设置备注
               </a-menu-item>
+              <a-menu-item key="models" @click="batchModelsOpen = true">
+                <BranchesOutlined />
+                批量检测可用模型
+              </a-menu-item>
               <a-menu-item key="sold" @click="markSold([...accountsStore.selectedIds], true)">
                 <TagOutlined />
                 批量标记为已出售
@@ -1035,6 +1042,11 @@ async function batch(kind: 'refresh' | 'check'): Promise<void> {
       entity="账号"
       @submit="applyBatchNote"
       @close="closeNote"
+    />
+    <BatchModelsModal
+      v-if="batchModelsOpen"
+      :accounts="batchTargets"
+      @close="batchModelsOpen = false"
     />
     <AccountInfoModal
       v-if="infoTarget"
