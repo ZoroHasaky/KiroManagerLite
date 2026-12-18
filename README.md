@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.5.0-6c5ce7" alt="version">
+  <img src="https://img.shields.io/badge/version-1.5.1-6c5ce7" alt="version">
   <img src="https://img.shields.io/badge/updated-2026--12--18-2f9e44" alt="updated">
   <img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="license">
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-lightgrey" alt="platform">
@@ -130,7 +130,7 @@
   </a>
 </p>
 
-**最新版本：v1.5.0**（2026-12-18） · 变更详情见 [CHANGELOG.md](CHANGELOG.md)
+**最新版本：v1.5.1**（2026-12-18） · 变更详情见 [CHANGELOG.md](CHANGELOG.md)
 
 ### 选择对应的安装包
 

@@ -20,6 +20,7 @@ import {
   buildSplitBundle,
   bundleFilename,
   exportFilename,
+  withPlanPrefix,
   type ExportFormat
 } from '@/utils/transfer'
 import { toPlain } from '@/utils/ipc'
@@ -146,7 +147,7 @@ function copy(): void {
 
 async function saveFile(): Promise<void> {
   if (targets.value.length === 0) return void message.warning('没有可导出的账号')
-  const filename = exportFilename(format.value, targets.value)
+  const filename = withPlanPrefix(exportFilename(format.value, targets.value), targets.value)
   const res = await window.api.exportToFile(content(), filename)
   if (!res.success) return void message.error(res.error || '导出失败')
   if (!res.data?.saved) return
@@ -158,7 +159,7 @@ async function saveFile(): Promise<void> {
 async function saveZip(): Promise<void> {
   if (targets.value.length === 0) return void message.warning('没有可导出的账号')
   const bundle: ExportBundle = {
-    files: [{ name: exportFilename(format.value, targets.value), content: content() }]
+    files: [{ name: withPlanPrefix(exportFilename(format.value, targets.value), targets.value), content: content() }]
   }
   await sendZip(bundle, `已打包导出 ${targets.value.length} 个账号`)
 }
@@ -178,7 +179,10 @@ async function sendZip(bundle: ExportBundle, successText: string): Promise<void>
   zipping.value = true
   try {
     // 响应式代理无法结构化克隆，过 IPC 前先剥成普通对象
-    const res = await window.api.exportToZip(toPlain(bundle), bundleFilename(targets.value))
+    const res = await window.api.exportToZip(
+      toPlain(bundle),
+      withPlanPrefix(bundleFilename(targets.value), targets.value)
+    )
     if (!res.success) return void message.error(res.error || '导出失败')
     if (!res.data?.saved) return
     message.success(`${successText}（共 ${res.data.count ?? 0} 个文件）`)

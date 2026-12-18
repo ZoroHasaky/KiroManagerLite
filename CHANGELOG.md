@@ -3,6 +3,14 @@
 本文件记录 Kiro Manager Lite 的版本变更。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [1.5.1] - 2026-12-18
+
+### 改进
+
+- 导出账号保存为文件（含 zip）时，文件名前加上本次导出账号的套餐统计，
+  例如 `5pro 4pro+ 1max 2power kiro-accounts-20261218-153012.json`；数量为 0 的档位不写。
+  逐个分割导出时压缩包内的单账号文件名保持不变，方便直接回导
+
 ## [1.5.0] - 2026-12-18
 
 ### 新增

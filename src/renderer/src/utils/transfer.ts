@@ -8,7 +8,8 @@ import type {
   AccountGroup,
   AccountImportItem,
   ExportBundle,
-  IdpType
+  IdpType,
+  SubscriptionType
 } from '@shared/types'
 
 /** 与 AccountExportFormat 同一套取值，导出格式需要持久化所以类型定义放在 shared */
@@ -378,6 +379,39 @@ export function safeNamePart(value: string): string {
     .replace(/[^a-zA-Z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '')
   return cleaned.slice(0, 40)
+}
+
+/** 档位在文件名里的写法，顺序即前缀里的排列顺序 */
+const PLAN_NAME_PARTS: [SubscriptionType, string][] = [
+  ['Pro', 'pro'],
+  ['Pro_Plus', 'pro+'],
+  ['Pro_Max', 'max'],
+  ['Power', 'power'],
+  ['Teams', 'teams'],
+  ['Student', 'student'],
+  ['Free', 'free']
+]
+
+/**
+ * 按档位统计数量，拼成文件名前缀，例如「5pro 4pro+ 1max 2power」。
+ * 磁盘上可能留着已废弃的档位值，认不出来的按 Free 计。
+ */
+export function planSummary(accounts: Account[]): string {
+  const counts = new Map<SubscriptionType, number>()
+  for (const account of accounts) {
+    const raw = account.subscription?.type
+    const type = PLAN_NAME_PARTS.some(([t]) => t === raw) ? raw : 'Free'
+    counts.set(type, (counts.get(type) ?? 0) + 1)
+  }
+  return PLAN_NAME_PARTS.filter(([type]) => counts.has(type))
+    .map(([type, part]) => `${counts.get(type)}${part}`)
+    .join(' ')
+}
+
+/** 文件名前面加上档位统计，统计为空（没有账号）时原样返回 */
+export function withPlanPrefix(filename: string, accounts: Account[]): string {
+  const summary = planSummary(accounts)
+  return summary ? `${summary} ${filename}` : filename
 }
 
 /**
