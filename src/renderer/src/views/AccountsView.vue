@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, nextTick, ref, toRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import { Checkbox, message } from 'ant-design-vue'
 import {
   BranchesOutlined,
   CrownOutlined,
@@ -19,7 +19,8 @@ import {
   SearchOutlined,
   SyncOutlined,
   TagOutlined,
-  UploadOutlined
+  UploadOutlined,
+  UserDeleteOutlined
 } from '@ant-design/icons-vue'
 import AccountCard from '@/components/accounts/AccountCard.vue'
 import CardContextMenu, { type ContextMenuItem } from '@/components/common/CardContextMenu.vue'
@@ -46,6 +47,7 @@ import { useSettingsStore } from '@/stores/settings'
 import { displayEmail as maskedEmail } from '@/utils/display'
 import { NO_BATCH_QUERY_HITS } from '@/utils/batchQuery'
 import { toPlain } from '@/utils/ipc'
+import { freshAccount } from '@/utils/freshAccount'
 import { buildExportContent } from '@/utils/transfer'
 import {
   bodyPopupContainer,
@@ -550,6 +552,111 @@ function removeSelected(): void {
   )
 }
 
+// ============ 官网删除账号 ============
+
+/** 官网删除是否在进行：批量串行跑完之前不允许再发起一轮 */
+const portalDeleting = ref(false)
+
+/**
+ * 在 Kiro 官网注销账号（与订阅管理「删除账号」Tab 同一个接口），单个与批量共用。
+ *
+ * 先二次确认，确认框里可选「成功后从本地移除」（默认勾选：注销后凭证立即失效，留着也用不了）。
+ * 逐个串行执行，每个账号先按需续一次 token 再调接口；失败的账号原样留在本地，原因写进结果提示。
+ */
+function portalDelete(accounts: Account[]): void {
+  if (accounts.length === 0) return void message.info('请先选择账号')
+  if (portalDeleting.value) return void message.info('官网删除正在进行，请等它结束')
+
+  const removeLocal = ref(true)
+  const preview = accounts.slice(0, 5).map((a) => displayEmail(a.email))
+  const more = accounts.length > preview.length ? `等 ${accounts.length} 个账号` : ''
+  confirmDanger({
+    title: accounts.length === 1 ? '在官网删除账号' : `在官网删除 ${accounts.length} 个账号`,
+    okText: '确认删除',
+    okButtonProps: { type: 'primary', danger: true },
+    content: () =>
+      h('div', { style: 'display:flex;flex-direction:column;gap:8px' }, [
+        h('div', null, `${preview.join('、')}${more}`),
+        h(
+          'div',
+          null,
+          '会调用 Kiro 官网的删除账号接口（与设置页里「Delete account」效果相同），不打开浏览器。Kiro 侧的账号删除后无法恢复。'
+        ),
+        h(
+          Checkbox,
+          {
+            checked: removeLocal.value,
+            'onUpdate:checked': (value: boolean) => (removeLocal.value = value)
+          },
+          () => '成功后从本地移除'
+        )
+      ]),
+    onOk: () => void runPortalDelete(accounts, removeLocal.value)
+  })
+}
+
+async function runPortalDelete(accounts: Account[], removeLocal: boolean): Promise<void> {
+  portalDeleting.value = true
+  const key = 'portal-delete'
+  const multi = accounts.length > 1
+  if (multi) {
+    batchProgress.value = `官网删除 0/${accounts.length}`
+    message.open({ key, type: 'loading', content: h(BatchProgressText), duration: 0 })
+  }
+
+  const done: string[] = []
+  const failures: string[] = []
+  try {
+    for (const [index, account] of accounts.entries()) {
+      setBusy(account.id, 'portal-delete')
+      try {
+        const res = await window.api.deletePortalAccount(toPlain(await freshAccount(account)))
+        const error = !res.success ? res.error : res.data?.success ? '' : res.data?.error
+        if (error !== '') failures.push(`${account.email}：${error || '删除失败'}`)
+        else done.push(account.id)
+      } catch (error) {
+        failures.push(`${account.email}：${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        setBusy(account.id, undefined)
+      }
+      if (multi) batchProgress.value = `官网删除 ${index + 1}/${accounts.length}`
+    }
+
+    let localError = ''
+    if (removeLocal && done.length) {
+      const removed = await accountsStore.removeAccounts(done)
+      if (removed.error) localError = removed.error
+      else clearDeletedAccountUi(done)
+    }
+
+    message.destroy(key)
+    const suffix = localError ? `；本地移除失败：${localError}` : ''
+    if (failures.length) {
+      console.warn('[官网删除] 失败明细', failures)
+      const text = multi
+        ? `官网删除完成：成功 ${done.length}，失败 ${failures.length}（${failures[0]}${failures.length > 1 ? ' 等' : ''}）`
+        : `官网删除失败：${failures[0].split('：').slice(1).join('：')}`
+      message.warning(text + suffix, 6)
+    } else if (localError) {
+      message.warning(`官网已删除 ${done.length} 个账号${suffix}`, 6)
+    } else {
+      message.success(
+        multi
+          ? `已在官网删除 ${done.length} 个账号${removeLocal ? '，并已从本地移除' : ''}`
+          : `已在官网删除${removeLocal ? '，并已从本地移除' : ''}`
+      )
+    }
+  } finally {
+    message.destroy(key)
+    portalDeleting.value = false
+  }
+}
+
+/** 卡片按钮：稳定的函数引用，理由同 cardHandlers */
+function portalDeleteOne(account: Account): void {
+  portalDelete([account])
+}
+
 // ============ 回收站 ============
 
 /** 进出回收站时清空勾选：两边条目互不可见，勾选状态跨视图没有意义 */
@@ -568,6 +675,7 @@ const normalMenu: ContextMenuItem[] = [
   { key: 'sold', label: '标记为已出售', icon: TagOutlined },
   { key: 'unsold', label: '取消已出售', icon: TagOutlined },
   { key: 'trash', label: '放入回收站', icon: RestOutlined, divided: true },
+  { key: 'portal-delete', label: '在官网删除账号', icon: UserDeleteOutlined, danger: true },
   { key: 'remove', label: '删除该账号', icon: DeleteOutlined, danger: true }
 ]
 
@@ -634,7 +742,9 @@ function onContextMenu(key: string): void {
   else if (key === 'unsold') markSold([...ids], false)
   else if (key === 'trash') moveToTrash([...ids], true)
   else if (key === 'restore') moveToTrash([...ids], false)
-  else if (key === 'remove') multi ? removeSelected() : removeOne(account)
+  else if (key === 'portal-delete') {
+    portalDelete(multi ? accountsStore.accounts.filter((a) => ids.includes(a.id)) : [account])
+  } else if (key === 'remove') multi ? removeSelected() : removeOne(account)
 }
 
 /**
@@ -916,6 +1026,15 @@ async function batch(kind: 'refresh' | 'check'): Promise<void> {
                 <CrownOutlined />
                 批量生成订阅链接
               </a-menu-item>
+              <a-menu-item
+                key="portal-delete"
+                danger
+                :disabled="portalDeleting"
+                @click="portalDelete(batchTargets)"
+              >
+                <UserDeleteOutlined />
+                在官网删除账号
+              </a-menu-item>
             </a-menu>
           </template>
         </a-dropdown>
@@ -984,6 +1103,7 @@ async function batch(kind: 'refresh' | 'check'): Promise<void> {
           @pay="cardHandlers.pay"
           @edit="cardHandlers.edit"
           @remove="removeOne"
+          @portal-delete="portalDeleteOne"
           @refresh-key="refreshKey"
           @refresh-usage="refreshUsage"
           @copy-token="copyToken"

@@ -13,6 +13,7 @@ import {
   KeyOutlined,
   ProfileOutlined,
   SyncOutlined,
+  UserDeleteOutlined,
   WalletOutlined
 } from '@ant-design/icons-vue'
 import { useSettingsStore } from '@/stores/settings'
@@ -65,6 +66,8 @@ const emit = defineEmits<{
   info: [account: Account]
   edit: [account: Account]
   remove: [account: Account]
+  /** 在 Kiro 官网注销该账号（不可恢复），确认与执行由父组件负责 */
+  'portal-delete': [account: Account]
   'refresh-key': [account: Account]
   'refresh-usage': [account: Account]
   'copy-token': [account: Account]
@@ -219,6 +222,7 @@ type ActionKey =
   | 'info'
   | 'edit'
   | 'remove'
+  | 'portal-delete'
 
 interface MenuEntry {
   key: ActionKey
@@ -259,6 +263,13 @@ const actions = computed<CardAction[]>(() => [
     icon: WalletOutlined
   },
   { id: 'edit', action: 'edit', title: '编辑', icon: EditOutlined },
+  {
+    id: 'portal-delete',
+    action: 'portal-delete',
+    title: '在官网删除账号（Kiro 侧注销，不可恢复）',
+    icon: UserDeleteOutlined,
+    danger: true
+  },
   { id: 'remove', action: 'remove', title: '删除', icon: DeleteOutlined, danger: true }
 ])
 

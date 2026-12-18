@@ -41,7 +41,8 @@ export function copyText(text: string, successMessage: string): void {
  */
 export function confirmDanger(options: {
   title: string
-  content?: string | VNode
+  /** 传函数时每次重渲染都会重新求值，确认框里放可交互控件（如复选框）要用这种写法 */
+  content?: string | VNode | (() => VNode)
   okText: string
   onOk: () => void | Promise<unknown>
   okButtonProps?: { type?: 'primary'; danger?: boolean }
